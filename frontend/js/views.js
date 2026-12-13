@@ -1327,13 +1327,26 @@ window.viewsMixin = () => {
     setTermTheme() { if (term) term.options.theme = this.termTheme() },
     termRefit() { if (term && fit) { fit.fit(); term.focus() } },
     termSize(d) { this.termFont = Math.min(20, Math.max(11, this.termFont + d)); localStorage.setItem('termFont', this.termFont); if (term) { term.options.fontSize = this.termFont; this.termRefit() } },
-    openTerm() {
+    termUsers: [], termUser: '', termTyped: false,
+    async openTerm() {
+      const r = await this.api('/api/shell/users');
+      if (this.view !== 'terminal' || !this.user) return;
+      if (!r.ok) { this.toast(r.err, 'err'); return }
+      this.termUsers = r.data.users;
+      const known = n => this.termUsers.some(u => u.name === n);
+      if (!known(this.termUser)) {
+        const last = localStorage.getItem('termUser');
+        this.termUser = known(last) ? last : this.termUsers.length === 1 ? this.termUsers[0].name : '';
+      }
+      if (this.termUser) this.$nextTick(() => this.termShow());
+    },
+    termShow() {
       const el = this.$refs.term;
       if (!term) {
         term = new Terminal({ fontFamily: '"JetBrains Mono", monospace', fontSize: this.termFont, cursorBlink: true, theme: this.termTheme() });
         fit = new FitAddon.FitAddon(); term.loadAddon(fit); term.open(el);
         const send = o => ws && ws.readyState === 1 && ws.send(JSON.stringify(o));
-        term.onData(d => send({ t: 'i', d }));
+        term.onData(d => { this.termTyped = true; send({ t: 'i', d }) });
         term.onResize(({ cols, rows }) => send({ t: 'r', cols, rows }));
         new ResizeObserver(() => term && el.offsetWidth && fit.fit()).observe(el);
       }
@@ -1341,11 +1354,21 @@ window.viewsMixin = () => {
       if (!ws || ws.readyState > 1) this.termConnect();
       term.focus();
     },
+    termPick(name) {
+      const go = () => {
+        this.termUser = name; localStorage.setItem('termUser', name);
+        this.$nextTick(() => { if (term) { this.termConnect(); term.focus() } else this.termShow() });
+      };
+      if (name === this.termUser) return;
+      if (this.termState !== 'open' || !this.termTyped) return go();
+      this.ask(T('Zu „{n}“ wechseln?', { n: name }), T('Die offene Sitzung von „{n}“ wird beendet, laufende Programme darin auch.', { n: this.termUser }), T('Wechseln'), go);
+    },
     termConnect() {
-      term.reset(); this.termState = 'connecting';
-      const sock = ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/shell`); sock.binaryType = 'arraybuffer';
-      sock.onopen = () => { this.termState = 'open'; sock.send(JSON.stringify({ t: 'r', cols: term.cols, rows: term.rows })) };
-      sock.onmessage = e => term && term.write(new Uint8Array(e.data));
+      if (ws) { const old = ws; ws = null; old.close() }
+      term.reset(); this.termState = 'connecting'; this.termTyped = false;
+      const sock = ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/shell?user=${encodeURIComponent(this.termUser)}`); sock.binaryType = 'arraybuffer';
+      sock.onopen = () => { if (ws !== sock) return; this.termState = 'open'; sock.send(JSON.stringify({ t: 'r', cols: term.cols, rows: term.rows })) };
+      sock.onmessage = e => ws === sock && term && term.write(new Uint8Array(e.data));
       sock.onclose = e => { if (ws === sock) { this.termState = 'closed'; const why = T({ 4401: 'Sitzung abgelaufen, bitte neu anmelden', 4403: 'Keine Berechtigung' }[e.code] || 'Verbindung beendet'); term && term.write(`\r\n\x1b[90m[${why}]\x1b[0m\r\n`) } };
     },
     closeTerm() { if (ws) { const s = ws; ws = null; s.close() } term && term.dispose(); term = fit = null; this.termState = 'idle' },

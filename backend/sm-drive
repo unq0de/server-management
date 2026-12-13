@@ -14,7 +14,6 @@ Wird von install.sh root-eigen nach /usr/local/sbin kopiert und prüft alle Eing
 (dem Dashboard-Dienst) wird nicht vertraut. Eingebunden wird nur, was lsblk als USB-Laufwerk mit einem
 bekannten Dateisystem meldet, und immer mit nosuid,nodev,noexec."""
 import fcntl
-import grp
 import json
 import os
 import pwd
@@ -26,7 +25,7 @@ from pathlib import Path
 
 CONFIG = Path("/etc/server-management/files.json")
 BASE = "/media/usb"
-SVC_USER = "dashboard"
+INSTALL = Path("/etc/server-management/install.json")
 LOCK = "/run/lock/server-management-drives.lock"
 STATE = Path("/run/server-management/ejected-drives.json")
 USBDEV = re.compile(r"^\d+-\d+(\.\d+)*$")
@@ -62,6 +61,18 @@ def owner():
         return pwd.getpwnam(name)
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise DriveError(f"Konfiguration {CONFIG} ist ungültig (sudo ./install.sh ausführen)") from e
+
+
+def service_gid():
+    """Gruppe des Benutzers, unter dem das Dashboard läuft (bei der Installation gewählt)."""
+    try:
+        name = json.loads(INSTALL.read_text()).get("service_user") or "dashboard"
+    except (OSError, ValueError, AttributeError):
+        name = "dashboard"
+    try:
+        return pwd.getpwnam(name).pw_gid
+    except (KeyError, TypeError) as e:
+        raise DriveError(f"Konfiguration {INSTALL} ist ungültig (sudo ./install.sh ausführen)") from e
 
 
 def mounts():
@@ -248,7 +259,7 @@ def do_mount(name):
     if not d["supported"]:
         raise DriveError(f"Dateisystem „{d['fstype']}“ wird nicht unterstützt")
     o = owner()
-    gid = grp.getgrnam(SVC_USER).gr_gid
+    gid = service_gid()
     base = "nosuid,nodev,noexec"
     fstype = d["fstype"]
     if fstype == "vfat":

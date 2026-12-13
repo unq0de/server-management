@@ -466,12 +466,14 @@
       </section>
 
       <section x-show="view==='terminal'" @keydown.escape.window="!$event.target.closest('.xterm') && (termFull = false)"><div class="card term-card" :class="{full: termFull}">
-        <div class="term-bar"><span class="mono term-title" x-text="user ? user.username + '@' + (s?.hostname || 'server') : 'Web-Shell'"></span><span class="sp"></span>
+        <div class="term-bar"><template x-if="termUser && termUsers.length > 1"><select class="term-user" :aria-label="t('Linux-Benutzer')" :value="termUser" @change="termPick($el.value); $el.value = termUser"><template x-for="u in termUsers" :key="u.name"><option :value="u.name" :selected="u.name === termUser" x-text="u.password ? u.name : u.name + t(' (ohne Passwort)')"></option></template></select></template><span class="mono term-title" x-text="(termUsers.length > 1 ? '' : termUser) + (termUser ? '@' : '') + (s?.hostname || 'server')"></span><span class="sp"></span>
           <span class="b" :class="{ok:termState==='open',warn:termState==='connecting'}" x-show="termState!=='idle'" x-text="{open:t('verbunden'),connecting:t('verbinde …'),closed:t('getrennt')}[termState]"></span>
           <button class="btn sm" x-show="termState==='closed'" @click="termConnect()"><svg class="i"><use href="vendor/icons.svg#rotate-cw"/></svg><span x-text="t('Neu verbinden')"></span></button>
           <button class="btn sm icon ghost" @click="termSize(-1)" :disabled="termFont<=11" :title="t('Schrift kleiner')" :aria-label="t('Schrift kleiner')">A−</button><button class="btn sm icon ghost" @click="termSize(1)" :disabled="termFont>=20" :title="t('Schrift größer')" :aria-label="t('Schrift größer')">A+</button>
           <button class="btn sm icon ghost" @click="termFull=!termFull; $nextTick(()=>termRefit())" :title="termFull ? t('Vollbild beenden (Esc)') : t('Vollbild')" :aria-label="termFull ? t('Vollbild beenden') : t('Vollbild')"><svg class="i"><use :href="'vendor/icons.svg#'+(termFull ? 'minimize-2' : 'maximize-2')"/></svg></button></div>
-        <div class="term" x-ref="term"></div></div></section>
+        <div class="term" x-ref="term" x-show="termUser"></div>
+        <div class="term-pick" x-show="!termUser && termUsers.length"><h2 x-text="t('Terminal öffnen als')"></h2>
+          <div class="list"><template x-for="u in termUsers" :key="u.name"><button class="term-opt" @click="termPick(u.name)"><b class="mono" x-text="u.name"></b><span class="sub" x-text="u.password ? t('fragt nach dem Linux-Passwort') : t('Dienstkonto, ohne Passwort')"></span><svg class="i"><use href="vendor/icons.svg#chevron-right"/></svg></button></template></div></div></div></section>
 
       <section x-show="view==='power'">
         <div class="card strip three">

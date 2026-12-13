@@ -1,7 +1,12 @@
-import json, socket, threading, time
+import json, os, pwd, signal, socket, threading, time
+from types import SimpleNamespace
 import pytest
 from starlette.websockets import WebSocketDisconnect
-from conftest import audit_rows, new_client, set_features
+from app import shell_routes
+from conftest import SANDBOX, audit_rows, new_client, set_features
+
+ME = pwd.getpwuid(os.getuid()).pw_name
+SHELL = f"/ws/shell?user={ME}"
 
 
 def connect(client, url, headers=None, **kw):
@@ -20,6 +25,94 @@ def closed_code(client, url, **kw):
     return e.value.code
 
 
+@pytest.fixture
+def accounts(monkeypatch):
+    """A service with its own system account (name and shell of the tester), next to normal and unusable accounts."""
+    def acc(name, uid, shell="/bin/bash", home="/tmp"):
+        return SimpleNamespace(pw_name=name, pw_uid=uid, pw_shell=shell, pw_dir=home)
+    monkeypatch.setattr(shell_routes, "service_account", lambda: acc(ME, 995))
+    monkeypatch.setattr(shell_routes.pwd, "getpwall", lambda: [
+        acc("root", 0), acc("daemon", 1), acc(ME, 995), acc("max", 1000), acc("eva", 1001, "/usr/bin/zsh"),
+        acc("backup1", 1002, "/usr/sbin/nologin"), acc("nobody", 65534), acc("-c", 1003), acc("x; id", 1004)])
+    (SANDBOX / "su-calls").write_text("")
+    yield acc
+    (SANDBOX / "su-stubborn").unlink(missing_ok=True)
+
+
+def read_until(ws, *marks, timeout=15):
+    out, t = b"", time.time()
+    while not all(m in out for m in marks):
+        out += ws.receive_bytes()
+        assert time.time() - t < timeout, out[-500:]
+    return out
+
+
+def test_shell_users(anon, viewer, operator, admin, accounts, monkeypatch):
+    assert anon.get("/api/shell/users").status_code == 401
+    assert viewer.get("/api/shell/users").status_code == operator.get("/api/shell/users").status_code == 403
+    users = [{"name": "eva", "password": True}, {"name": "max", "password": True}]
+    assert admin.get("/api/shell/users").json()["users"] == users + [{"name": ME, "password": False}]
+    # The dashboard runs as a normal account: that one asks for its password too
+    monkeypatch.setattr(shell_routes, "service_account", lambda: accounts("max", 1000))
+    assert admin.get("/api/shell/users").json()["users"] == users
+    with connect(admin, "/ws/shell?user=max") as ws:
+        read_until(ws, b"Password: ")
+    assert (SANDBOX / "su-calls").read_text() == "-l max\n"
+
+
+@pytest.mark.parametrize("name", ["", "root", "daemon", "backup1", "nobody", "nosuch", "-c", "x; id", "max --help", "MAX"])
+def test_shell_refuses_other_accounts(admin, accounts, name):
+    from urllib.parse import quote
+    assert closed_code(admin, f"/ws/shell?user={quote(name)}") == 4403
+    assert closed_code(admin, "/ws/shell") == 4403
+    assert (SANDBOX / "su-calls").read_text() == "" and audit_rows("shell")[0]["result"] == "abgelehnt"
+
+
+def test_shell_as_another_user(admin, accounts):
+    with connect(admin, "/ws/shell?user=max") as ws:
+        read_until(ws, b"Password: ")
+        ws.send_text(json.dumps({"t": "i", "d": "right\n"}))
+        read_until(ws, b"shell of max")
+        ws.send_text(json.dumps({"t": "i", "d": "echo n-$((40+2))\n"}))
+        read_until(ws, b"n-42")
+    assert (SANDBOX / "su-calls").read_text() == "-l max\n"
+    with connect(admin, "/ws/shell?user=eva") as ws:
+        read_until(ws, b"Password: ")
+        ws.send_text(json.dumps({"t": "i", "d": "wrong\n"}))
+        with pytest.raises(WebSocketDisconnect):
+            while True:
+                ws.receive_bytes()
+    rows = audit_rows("shell")
+    assert any("Linux-Benutzer max" in r["detail"] and r["result"] == "gestartet" for r in rows)
+    assert "right" not in json.dumps(rows) and "wrong" not in json.dumps(rows)
+
+
+@pytest.mark.parametrize("stubborn", [False, True])
+def test_shell_ends_without_permission_to_signal(admin, accounts, monkeypatch, stubborn):
+    """After su the processes belong to somebody else; only closing the terminal can end them."""
+    procs, popen = [], shell_routes.subprocess.Popen
+    monkeypatch.setattr(shell_routes.subprocess, "Popen", lambda *a, **k: procs.append(popen(*a, **k)) or procs[-1])
+
+    def denied(pid, sig):
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(shell_routes.os, "killpg", denied)
+    if stubborn:
+        (SANDBOX / "su-stubborn").touch()
+    t = time.time()
+    with connect(admin, "/ws/shell?user=max") as ws:
+        read_until(ws, b"Password: ")
+        ws.send_text(json.dumps({"t": "i", "d": "right\n"}))
+        read_until(ws, b"shell of max")
+    while audit_rows("shell")[0]["result"] != "beendet":
+        assert time.time() - t < 12
+        time.sleep(0.1)
+    if stubborn:
+        procs[0].send_signal(signal.SIGKILL)
+    while procs[0].poll() is None:
+        assert time.time() - t < 12
+        time.sleep(0.1)
+
+
 def test_shell_rejects(anon, viewer, operator, admin):
     assert closed_code(anon, "/ws/shell") == 4401
     assert closed_code(viewer, "/ws/shell") == 4403
@@ -28,8 +121,8 @@ def test_shell_rejects(anon, viewer, operator, admin):
     assert any(r["result"] == "abgelehnt" for r in audit_rows("shell"))
 
 
-def test_shell_runs_commands(admin):
-    with connect(admin, "/ws/shell", headers={"origin": "https://testserver"}) as ws:
+def test_shell_runs_commands(admin, accounts):
+    with connect(admin, SHELL, headers={"origin": "https://testserver"}) as ws:
         ws.send_text(json.dumps({"t": "r", "rows": 40, "cols": 120}))
         ws.send_text("not json")
         ws.send_text(json.dumps({"t": "r", "rows": "x"}))
@@ -50,8 +143,8 @@ def test_shell_runs_commands(admin):
     assert rows[0]["result"] == "beendet" and rows[1]["result"] == "gestartet"
 
 
-def test_shell_environment_has_no_secrets(admin):
-    with connect(admin, "/ws/shell") as ws:
+def test_shell_environment_has_no_secrets(admin, accounts):
+    with connect(admin, SHELL) as ws:
         ws.send_text(json.dumps({"t": "i", "d": "env | grep -c -E 'JWT_SECRET|ADMIN_PASSWORD' ; echo done-$((20+3))\n"}))
         out, t = b"", time.time()
         while b"done-23\r\n" not in out:

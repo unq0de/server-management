@@ -21,12 +21,13 @@ Start with the log, it usually names the problem: `sudo journalctl -u server-man
 | Share: Windows refuses guest access | Windows 11 often blocks access without a password. Set up a share with sign-in: add an account under "Accounts for shares", choose "Only certain accounts" for the share, connect from Windows with that account and its password |
 | New icons or pages don't appear | Browser cache: clear it once (Ctrl+Shift+Del). After that the server always revalidates static files |
 | Share: "access denied" with password | The share password is a separate one ("Accounts for shares" on the Shares page); the dashboard password doesn't work here |
+| Terminal: "Authentication failure" | It asks for the Linux password of the chosen user, not the dashboard password. Accounts that only use an SSH key have none; set one with `sudo passwd <name>` |
 | Forgot the admin password | See [below](#resetting-the-admin-password) |
 | "Python 3.10 or newer is needed" | The distribution is too old. You need Debian 12, Ubuntu 22.04 or newer |
 
 ## Resetting the admin password
 
-Run this in the project folder. It asks for the new password (at least 10 characters) without showing it.
+Run this in the project folder. It asks for the new password (at least 10 characters) without showing it. If the dashboard runs under an existing account, replace `dashboard` with its name.
 
 ```bash
 cd backend

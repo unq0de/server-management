@@ -4,10 +4,13 @@ any JavaScript exception, Alpine expression error, console error or failed API c
 
 Chrome: $SM_TEST_CHROME, a Playwright headless shell in ~/.cache/ms-playwright, or chromium/google-chrome on PATH.
 Skipped when none is found."""
-import asyncio, base64, glob, json, os, shutil, socket, subprocess, tempfile, threading, time, urllib.request
+import asyncio, base64, glob, json, os, pwd, shutil, socket, subprocess, tempfile, threading, time, urllib.request
 from pathlib import Path
 import pytest
 from conftest import ADMIN_ONLY, ADMIN_PW, CONF, FAKE, ISO_DIR, ROOT, STORAGE
+from app import shell_routes  # noqa: E402  (conftest sets up the environment first)
+
+ME = pwd.getpwuid(os.getuid()).pw_name
 
 websockets = pytest.importorskip("websockets")
 
@@ -353,6 +356,47 @@ async def shares_page(b, out):
         FAKE.on("sm-share", ["status"], SHARE_STATUS)
 
 
+async def terminal_page(b):
+    """Choose the Linux user, switch, and find the same user again after a reload."""
+    async def opt(name):
+        await b.js(f"[...document.querySelectorAll('.term-opt')].find(x => x.querySelector('b').textContent === '{name}').click()")
+
+    async def switch(name):
+        await b.js(f"(() => {{ const e = document.querySelector('.term-user'); e.value = '{name}'; e.dispatchEvent(new Event('change')) }})()")
+
+    async def type_(text):
+        await b.js("document.querySelector('.term textarea').focus()")
+        await b.cmd("Input.insertText", text=text)
+        for kind in ("keyDown", "keyUp"):
+            await b.cmd("Input.dispatchKeyEvent", type=kind, key="Enter", code="Enter", windowsVirtualKeyCode=13, text="\r" if kind == "keyDown" else "")
+
+    screen = "document.querySelector('.term .xterm-rows')?.textContent || ''"
+    real = shell_routes.shell_users
+    shell_routes.shell_users = lambda: [{"name": "eva", "password": True}, {"name": "max", "password": True}, {"name": ME, "password": False}]
+    try:
+        await b.js(f"location.hash = '#/overview'; localStorage.removeItem('termUser'); {APP}.closeTerm(); {APP}.termUser = ''")
+        await b.until(f"{APP}.view === 'overview'")
+        await b.js("location.hash = '#/terminal'")
+        await b.until("document.querySelectorAll('.term-opt').length === 3 && document.querySelector('.term-pick').offsetParent")
+        assert await b.js(f"{APP}.termState") == "idle"
+        await opt("max")
+        await b.until(f"({screen}).includes('Password:')")
+        await switch("eva")  # nothing typed yet: no question
+        await b.until(f"{APP}.termUser === 'eva' && {APP}.termState === 'open' && ({screen}).includes('Password:')")
+        await type_("right")
+        await b.until(f"({screen}).includes('shell of eva')")
+        await switch("max")
+        await b.until(f"{APP}.dlg.kind === 'confirm'")
+        assert await b.js(f"[{APP}.termUser, document.querySelector('.term-user').value, {APP}.termState].join()") == "eva,eva,open"
+        await b.js(f"{APP}.confirmOk()")
+        await b.until(f"{APP}.termUser === 'max' && {APP}.termState === 'open' && ({screen}).includes('Password:')")
+        assert await b.js("document.querySelector('.term-user').value") == "max"
+        await b.cmd("Page.reload")
+        await b.until(f"!!window.Alpine && {APP}.view === 'terminal' && {APP}.termUser === 'max' && ({screen}).includes('Password:')", 15)
+    finally:
+        shell_routes.shell_users = real
+
+
 async def controls(b):
     """The drawn select list, the account menu and the keyboard handling of dialogs."""
     async def press(key, mods=0):
@@ -488,6 +532,7 @@ async def scenario(base, out):
             (out / "dlg-fwrule.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
             await b.js(f"{APP}.dlg = {{ kind: null }}")
             await shares_page(b, out)
+            await terminal_page(b)
             await controls(b)
             await b.js("i18n.set('de'); location.hash = '#/vms'")
             await b.until(f"{APP}.view === 'vms' && ({APP}.vms?.length || {APP}.vms?.domains?.length || 0) >= 0")

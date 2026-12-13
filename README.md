@@ -19,7 +19,7 @@ A web dashboard for a Debian or Ubuntu server at home. Restart a service, copy a
 - Create and run virtual machines, with snapshots and their screen in the browser
 - Set who can reach which port, using `ufw`
 - Install updates and packages
-- Open a terminal, restart the server, or start a VS Code Tunnel
+- Open a terminal as any user of the server, restart the server, or start a VS Code Tunnel
 
 You can leave out shares, external drives, the firewall, virtual machines and the VS Code Tunnel during installation. Their pages then don't show up.
 
@@ -50,6 +50,8 @@ sudo ./install.sh
 ```
 
 **Think about where you clone it.** Unless you choose something else, the folder *above* the project becomes the storage folder in the file browser, and every operator can change and delete what's in there. If you clone into your home folder, that's your entire home folder. You can pick a different one on the installer's "Files" page.
+
+The same page asks which account runs the dashboard. By default the installer creates a separate user called `dashboard`. If you don't want an extra user, it can run as your own account, but that is less safe. [What's the difference?](docs/setup.md#which-account-runs-the-dashboard)
 
 The installer asks its questions first, shows a summary, and then works through it without interrupting you. If your SSH connection drops, it carries on. Run `sudo ./install.sh` again to get back to it.
 
@@ -90,13 +92,13 @@ More to read:
 
 Read this before you give anyone an account.
 
-- **Admins are as good as root.** They have a shell and can install packages. Only hand out that role to people you would give your root password.
+- **Admins are as good as root.** They can install packages and open a terminal. Only hand out that role to people you would give your root password.
 - **Operators can read, change and delete everything in the storage folders.** Don't keep secrets there.
 - **Shares without a password** can be read by everyone in your network.
 - **A VS Code Tunnel makes the server reachable from outside**, through Microsoft's servers. Leave it out if you don't need it.
 - **Whoever can write to the project folder can become root**, because the installer runs code from it.
 
-The dashboard itself doesn't run as root. It has its own user, listens only on localhost, and sits behind Caddy, which handles HTTPS. For anything that needs root it calls a handful of small helper scripts through `sudo`, and those check every argument again. Sign-in and role are checked on the server for each request, and passwords are stored as Argon2 hashes. The pages load nothing from other servers, fonts included.
+The dashboard itself doesn't run as root. Unless you choose otherwise it has its own user with few rights. It listens only on localhost, and sits behind Caddy, which handles HTTPS. For anything that needs root it calls a handful of small helper scripts through `sudo`, and those check every argument again. Sign-in and role are checked on the server for each request, and passwords are stored as Argon2 hashes. The pages load nothing from other servers, fonts included.
 
 ## Development
 

@@ -1,9 +1,35 @@
-import asyncio, fcntl, json, os, pty, pwd, signal, struct, subprocess, termios, time
+import asyncio, fcntl, json, os, pty, pwd, re, signal, struct, subprocess, termios, threading, time
 from urllib.parse import urlparse
-from fastapi import APIRouter, HTTPException, WebSocket
-from .core import COOKIE, RANK, audit, user_from_token
+from fastapi import APIRouter, Depends, HTTPException, WebSocket
+from .core import COOKIE, RANK, audit, require, user_from_token
 
 r = APIRouter()
+SU = os.environ.get("SM_SU_BIN", "/usr/bin/su")
+# Wie eligible_users() in sm-share: normale Konten mit Login-Shell
+MIN_UID, MAX_UID = 1000, 59999
+NAME = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+NO_LOGIN = {"nologin", "false", "sync", "halt", "shutdown", ""}
+
+
+def service_account():
+    return pwd.getpwuid(os.getuid())
+
+
+def shell_users():
+    """Konten für das Terminal. Nur ein eigener Dienstbenutzer (Systemkonto) öffnet die Shell ohne Passwort. Läuft der
+    Dienst unter einem normalen Konto, fragt auch dieses: sonst käme jeder Dashboard-Admin ohne Passwort hinein."""
+    out = sorted(u.pw_name for u in pwd.getpwall()
+                 if MIN_UID <= u.pw_uid <= MAX_UID and NAME.match(u.pw_name) and os.path.basename(u.pw_shell) not in NO_LOGIN)
+    users = [{"name": n, "password": True} for n in dict.fromkeys(out)]
+    svc = service_account()
+    if svc.pw_uid < MIN_UID:
+        users.append({"name": svc.pw_name, "password": False})
+    return users
+
+
+@r.get("/api/shell/users")
+def get_shell_users(user=Depends(require("admin"))):
+    return {"users": shell_users()}
 
 
 def _winsize(fd, rows, cols):
@@ -13,6 +39,23 @@ def _winsize(fd, rows, cols):
 
 def _tty_setup():
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
+def end_session(proc, username, target, ip, started):
+    """Beendet die Shell, nachdem ihr Terminal geschlossen wurde. Nach "su" gehören die Prozesse einem anderen Benutzer,
+    Signale sind dann verboten; es bleibt das SIGHUP des Kernels, wie bei einer getrennten SSH-Verbindung."""
+    for sig in (signal.SIGHUP, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            proc.wait(2)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    audit(username, "shell", "beendet", f"Linux-Benutzer {target}, Dauer {int(time.time() - started)} s, IP {ip}")
+    proc.wait()  # falls ein Programm SIGHUP ignoriert: später aufräumen
 
 
 @r.websocket("/ws/shell")
@@ -33,21 +76,28 @@ async def shell(ws: WebSocket):
         audit(user["username"], "shell", "abgelehnt", f"Origin {origin}, IP {ip}")
         await ws.close(code=4403)
         return
+    target = ws.query_params.get("user") or ""
+    account = next((u for u in shell_users() if u["name"] == target), None)
+    if not account:
+        audit(user["username"], "shell", "abgelehnt", f"Linux-Benutzer {target[:40]!r}, IP {ip}")
+        await ws.close(code=4403)
+        return
     await ws.accept()
 
-    # PTY + Shell als aktueller User (dashboard), nie root, mit sauberer Umgebung (ohne Secrets)
-    pw = pwd.getpwuid(os.getuid())
+    # PTY mit sauberer Umgebung (ohne Secrets): die Shell des Dienstbenutzers oder "su", das selbst nach dem Passwort fragt
+    pw = service_account()
+    cmd = [SU, "-l", target] if account["password"] else [pw.pw_shell, "-l"]
     env = {"TERM": "xterm-256color", "LANG": "C.UTF-8", "HOME": pw.pw_dir, "USER": pw.pw_name,
            "LOGNAME": pw.pw_name, "SHELL": pw.pw_shell,
            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
     master, slave = pty.openpty()
     _winsize(master, 24, 80)
-    proc = subprocess.Popen([pw.pw_shell, "-l"], stdin=slave, stdout=slave, stderr=slave, env=env,
+    proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=env,
                             cwd=pw.pw_dir if os.path.isdir(pw.pw_dir) else "/", close_fds=True,
                             start_new_session=True, preexec_fn=_tty_setup)
     os.close(slave)
     os.set_blocking(master, False)
-    audit(user["username"], "shell", "gestartet", f"IP {ip}")
+    audit(user["username"], "shell", "gestartet", f"Linux-Benutzer {target}, IP {ip}")
     started = time.time()
 
     loop, q = asyncio.get_running_loop(), asyncio.Queue()
@@ -101,20 +151,9 @@ async def shell(ws: WebSocket):
         for t in tasks:
             t.cancel()
         loop.remove_reader(master)
-        try:
-            os.killpg(proc.pid, signal.SIGHUP)
-        except ProcessLookupError:
-            pass
-        try:
-            await asyncio.to_thread(proc.wait, 2)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            await asyncio.to_thread(proc.wait)
         os.close(master)
-        audit(user["username"], "shell", "beendet", f"Dauer {int(time.time() - started)} s, IP {ip}")
+        # Eigener Thread: muss auch fertig werden, wenn diese Verbindung hier abgebrochen wird
+        threading.Thread(target=end_session, args=(proc, user["username"], target, ip, started), daemon=True).start()
         try:
             await ws.close()
         except Exception:

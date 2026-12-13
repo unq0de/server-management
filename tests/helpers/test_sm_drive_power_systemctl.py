@@ -27,7 +27,8 @@ def drv(runner, monkeypatch, tmp_path):
     monkeypatch.setattr(D, "LOCK", str(tmp_path / "lock"))
     (tmp_path / "files.json").write_text(json.dumps({"owner": ME.pw_name}))
     monkeypatch.setattr(D, "CONFIG", tmp_path / "files.json")
-    monkeypatch.setattr(D, "SVC_USER", grp.getgrgid(os.getgid()).gr_name)
+    (tmp_path / "install.json").write_text(json.dumps({"service_user": ME.pw_name}))
+    monkeypatch.setattr(D, "INSTALL", tmp_path / "install.json")
     monkeypatch.setattr(D, "run", runner)
     monkeypatch.setattr(D, "mounts", lambda: dict(mounts))
     sysfs = tmp_path / "sys"
@@ -223,6 +224,18 @@ def test_drive_main(drv, capsys):
     assert D.main(["list"]) == 0 and json.loads(capsys.readouterr().out)["drives"][0]["name"] == "sdb1"
     assert D.main(["format", "sdb1"]) == 2
     assert D.main(["mount", "bad"]) == 1 and "Ungültiger" in capsys.readouterr().out
+
+
+def test_drive_group_is_the_one_of_the_service(drv, monkeypatch, tmp_path):
+    assert D.service_gid() == ME.pw_gid
+    groups = {"dashboard": 983, "max": 1000}
+    monkeypatch.setattr(D.pwd, "getpwnam", lambda n: type("P", (), {"pw_gid": groups[n]}))
+    for text, gid in (('{"service_user": "max"}', 1000), ('{"home_access": true}', 983), ("broken", 983), ("[]", 983)):
+        (tmp_path / "install.json").write_text(text)
+        assert D.service_gid() == gid, text
+    (tmp_path / "install.json").write_text('{"service_user": "gone"}')
+    with pytest.raises(D.DriveError):
+        D.service_gid()
 
 
 def test_drive_owner_config_errors(drv):

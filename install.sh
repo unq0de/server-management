@@ -7,7 +7,7 @@ Usage: sudo ./install.sh [--plain | --yes]
   (none)    ask everything in a terminal interface, then install or update
   --plain   simple text questions instead of the interface
   --yes     no questions: use the last settings, or the defaults on a first install
-Settings can also be given as variables (sudo -E): SM_FEATURES, FILES_ROOTS, FILES_HOME_ACCESS, SM_IP
+Settings can also be given as variables (sudo -E): SM_FEATURES, FILES_ROOTS, FILES_HOME_ACCESS, SM_IP, SM_USER
 TXT
 }
 # tui: interface (default) | plain | probe: print the state as JSON | engine: install without questions, started by the interface
@@ -28,7 +28,7 @@ if [ "$MODE" = tui ] && { [ ! -t 0 ] || [ ! -t 1 ] || [ "${TERM:-dumb}" = dumb ]
 
 PROJECT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OWNER="$(stat -c %U "$PROJECT")"
-SVC_USER=dashboard
+SVC_DEFAULT=dashboard   # the separate system user; see choose_user
 DATA=/var/lib/server-management
 UNIT=/etc/systemd/system/server-management.service
 RUN_DIR=/run/server-management-install
@@ -181,6 +181,22 @@ choose_roots() {
   else r="$(dirname "$PROJECT")"; fi
   printf '%s\n' "${r//:/$'\n'}" | grep -vxF "$USB_BASE" | paste -sd: || true
 }
+# Account that runs the dashboard: the separate user, or an existing normal account (SM_USER=name). Remembered for later runs.
+choose_user() { local u="${SM_USER:-$(saved service_user)}"; echo "${u:-$SVC_DEFAULT}"; }
+user_problem() {
+  local uid shell
+  [ "$1" != "$SVC_DEFAULT" ] || return 0
+  [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] && uid="$(id -u "$1" 2>/dev/null)" && [ -n "$uid" ] || { echo "The account \"$1\" does not exist"; return; }
+  shell="$(getent passwd "$1" | cut -d: -f7)"
+  if [ "$uid" -lt 1000 ] || [ "$uid" -gt 59999 ]; then echo "\"$1\" is not a normal user account"; return; fi
+  case "${shell##*/}" in nologin|false|sync|halt|shutdown|'') echo "\"$1\" cannot sign in"; return ;; esac
+}
+SVC_USER="$(choose_user)"
+problem="$(user_problem "$SVC_USER")"
+if [ -n "$problem" ] && [ -z "${SM_USER:-}" ]; then   # the saved account is gone
+  echo "$problem. Using the separate user \"$SVC_DEFAULT\" instead." >&2; SVC_USER="$SVC_DEFAULT"; problem=""
+fi
+[ -z "$problem" ] || { echo "SM_USER: $problem. Choose a normal account, or \"$SVC_DEFAULT\" for a separate user." >&2; exit 1; }
 FIRST_INSTALL=1; [ ! -s "$DATA/app.db" ] || FIRST_INSTALL=0
 
 if [ "$MODE" = probe ] || [ "$MODE" = tui ]; then
@@ -194,7 +210,8 @@ if [ "$MODE" = probe ] || [ "$MODE" = tui ]; then
       [ -e /dev/kvm ] || printf 'kvm_missing\t1\n'
       own_ips | while read -r ip dev; do printf 'address\t%s\t%s\n' "$ip" "$dev"; done
       printf 'ip\t%s\n' "$(choose_ip)"; printf 'roots\t%s\n' "$(choose_roots)"; printf 'home_access\t%s\n' "$(choose_home_access)"
-      printf 'home\t%s\n' "$OWNER_HOME"; printf 'project\t%s\n' "$PROJECT"; printf 'first_install\t%s\n' "$FIRST_INSTALL"
+      printf 'home\t%s\n' "$OWNER_HOME"; printf 'service_user\t%s\n' "$SVC_USER"; printf 'service_default\t%s\n' "$SVC_DEFAULT"
+      printf 'owner\t%s\n' "$([ -n "$(user_problem "$OWNER")" ] || echo "$OWNER")"; printf 'project\t%s\n' "$PROJECT"; printf 'first_install\t%s\n' "$FIRST_INSTALL"
     } | python3 -c '
 import json, sys
 d = {"features": [], "addresses": [], "base": [], "roots": [], "compose_missing": False, "code_missing": False, "kvm_missing": False}
@@ -204,7 +221,7 @@ for line in sys.stdin:
     elif k == "address": d["addresses"].append({"ip": v[0], "dev": v[1]})
     elif k == "base": d["base"] = v[0].split()
     elif k == "roots": d["roots"] = [r for r in v[0].split(":") if r]
-    elif k in ("ip", "home", "project"): d[k] = v[0]
+    elif k in ("ip", "home", "project", "service_user", "service_default", "owner"): d[k] = v[0]
     else: d[k] = v[0] == "1"
 print(json.dumps(d))'
   }
@@ -262,6 +279,19 @@ done
 [ "${SKIP_SAMBA:-0}" = 1 ] && ON[shares]=0   # old option name
 for f in "${FEATURES[@]}"; do printf '  %-9s %s\n' "$f" "$([ "${ON[$f]}" = 1 ] && echo yes || echo no)"; done
 
+step "Account that runs the dashboard"
+if [ "$MODE" = plain ] && [ "$YES" = 0 ] && [ -t 0 ] && [ -z "${SM_USER:-}" ] && [ "$OWNER" != "$SVC_DEFAULT" ] && [ -z "$(user_problem "$OWNER")" ]; then
+  echo "A separate user \"$SVC_DEFAULT\" is recommended: a bug in the website can't directly reach your own files."
+  echo "With your account \"$OWNER\" there is no extra user, but the website can reach everything this account can,"
+  echo "and every program you run can use the root helpers of the dashboard without a password."
+  if ask "Use the separate user \"$SVC_DEFAULT\"?" "$([ "$SVC_USER" = "$SVC_DEFAULT" ] && echo 1 || echo 0)"; then SVC_USER="$SVC_DEFAULT"
+  elif [ "$SVC_USER" = "$SVC_DEFAULT" ]; then SVC_USER="$OWNER"; fi
+fi
+echo "  $SVC_USER"
+# The account the installed service runs as right now; only different while switching
+OLD_USER="$([ ! -f "$UNIT" ] || sed -n 's/^User=//p' "$UNIT" | head -1)"
+SWITCH=0; if [ -n "$OLD_USER" ] && [ "$OLD_USER" != "$SVC_USER" ] && [ -d "$DATA" ]; then SWITCH=1; fi
+
 step "Check packages"
 need=()
 mapfile -t need < <(packages_for base; for f in "${FEATURES[@]}"; do if [ "${ON[$f]}" = 1 ]; then packages_for "$f"; fi; done)
@@ -297,10 +327,10 @@ os.chmod(path + ".tmp", 0o644); os.replace(path + ".tmp", path)
 PY
 IP="$(choose_ip)"
 HOME_ACCESS="$(choose_home_access)"
-python3 - "$INSTALL_CFG" "$HOME_ACCESS" "$IP" "$(detect_ip)" "$(own_ips | cut -d' ' -f1 | paste -sd' ')" <<'PY'
+python3 - "$INSTALL_CFG" "$HOME_ACCESS" "$SVC_USER" "$IP" "$(detect_ip)" "$(own_ips | cut -d' ' -f1 | paste -sd' ')" <<'PY'
 import json, os, sys
-path, home, ip, detected, own = sys.argv[1:]
-cfg = {"home_access": home == "1"}
+path, home, user, ip, detected, own = sys.argv[1:]
+cfg = {"home_access": home == "1", "service_user": user}
 if ip and ip != detected:   # only an address chosen by hand is kept; otherwise a new address is picked up by itself
     cfg.update(ip=ip, ip_local=ip in own.split())
 with open(path + ".tmp", "w") as fh:
@@ -309,12 +339,15 @@ os.chmod(path + ".tmp", 0o644); os.replace(path + ".tmp", path)
 PY
 echo "Saved to $CONF_DIR"
 
-step "System user $SVC_USER"
-if id "$SVC_USER" >/dev/null 2>&1; then
+step "Service account $SVC_USER"
+if [ "$SVC_USER" != "$SVC_DEFAULT" ]; then
+  echo "Existing account; it is not changed."
+elif id "$SVC_USER" >/dev/null 2>&1; then
   usermod -s /bin/bash "$SVC_USER" 2>/dev/null || true
 else
   useradd --system --create-home --home-dir "/home/$SVC_USER" --shell /bin/bash "$SVC_USER"
 fi
+SVC_GROUP="$(id -gn "$SVC_USER")"
 
 step "APT lock file"
 APT_LOCK=/run/lock/server-management-apt.lock
@@ -322,16 +355,20 @@ if [ -e "$APT_LOCK" ] || [ -L "$APT_LOCK" ]; then
   [ -f "$APT_LOCK" ] && [ ! -L "$APT_LOCK" ] && [ "$(stat -c %h "$APT_LOCK")" -eq 1 ] || {
     echo "Unexpected APT lock file: $APT_LOCK" >&2; exit 1;
   }
-  chown "root:$SVC_USER" "$APT_LOCK"
+  chown "root:$SVC_GROUP" "$APT_LOCK"
   chmod 0660 "$APT_LOCK"
 else
-  install -o root -g "$SVC_USER" -m 0660 /dev/null "$APT_LOCK"
+  install -o root -g "$SVC_GROUP" -m 0660 /dev/null "$APT_LOCK"
 fi
 
 step "Data directory $DATA"
-install -d -o "$SVC_USER" -g "$SVC_USER" -m 750 "$DATA"
-[ -f "$DATA/.env" ] || install -m 600 -o "$SVC_USER" -g "$SVC_USER" /dev/null "$DATA/.env"
-chown "$SVC_USER:$SVC_USER" "$DATA/.env"; chmod 600 "$DATA/.env"
+if [ "$SWITCH" = 1 ]; then
+  echo "Handed over from $OLD_USER to $SVC_USER later, when the service is stopped."
+else
+  install -d -o "$SVC_USER" -g "$SVC_GROUP" -m 700 "$DATA"
+  [ -f "$DATA/.env" ] || install -m 600 -o "$SVC_USER" -g "$SVC_GROUP" /dev/null "$DATA/.env"
+  chown "$SVC_USER:$SVC_GROUP" "$DATA/.env"; chmod 600 "$DATA/.env"
+fi
 
 if [ "${ON[vms]}" = 1 ]; then
   step "VM folders"
@@ -350,14 +387,23 @@ sudo -u "$OWNER" bash -c 'cd "$1/backend" || exit 1
 
 phase files
 step "Files: storage locations and permissions"
+# Folders and files with credentials. The separate user is kept out by file permissions; an account that runs the
+# dashboard itself owns them, so there the dashboard has to refuse them (exclude in files.json).
+SECRETS=(.ssh .gnupg .aws .kube .docker .password-store .netrc .vscode .vscode-server .vscode-cli .code .mozilla .config/gh .config/rclone
+  .config/google-chrome .config/chromium .bash_history .python_history .lesshst .viminfo .local/share/keyrings)
+LOCKED=()
+if [ "$SVC_USER" != "$SVC_DEFAULT" ]; then
+  svc_home="$(getent passwd "$SVC_USER" | cut -d: -f6)"
+  for sec in "${SECRETS[@]}"; do LOCKED+=("$svc_home/$sec"); done
+fi
 ROOTS_IN="$(choose_roots)"
 if [ "${ON[drives]}" = 1 ]; then
   install -d -o root -g root -m 755 "$USB_BASE"
   ROOTS_IN="${ROOTS_IN:+$ROOTS_IN:}$USB_BASE"
 fi
-python3 - "$ROOTS_IN" "$OWNER" "$PROJECT" "$DATA" "$FILES_CFG" <<'PY'
+python3 - "$ROOTS_IN" "$OWNER" "$PROJECT" "$DATA" "$FILES_CFG" "${LOCKED[@]}" <<'PY'
 import json, os, sys
-roots_in, owner, project, data, path = sys.argv[1:]
+roots_in, owner, project, data, path, *locked = sys.argv[1:]
 sys.dont_write_bytecode = True
 sys.path.insert(0, project + "/installer")
 from checks import folder_problem
@@ -373,7 +419,7 @@ for r in roots_in.split(":"):
         roots.append(r)
 if not roots:
     sys.exit("No valid storage location for the file browser")
-cfg = {"roots": roots, "exclude": [os.path.realpath(project), os.path.realpath(data), "/etc/server-management"], "owner": owner,
+cfg = {"roots": roots, "exclude": [os.path.realpath(project), os.path.realpath(data), "/etc/server-management", *locked], "owner": owner,
        "hosts_allow": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"],
        "admin_roots": ["/"]}  # admins may browse the whole system in the file browser (operators only "roots")
 try:  # keep your own changes
@@ -424,7 +470,9 @@ step "Owner's home folder in the file browser (admins)"
 # The service may read and write in the home folder (so admins can work there). Folders with credentials are excluded.
 # Turn off (also takes the access back): FILES_HOME_ACCESS=0 sudo -E ./install.sh
 OWNER_HOME_DIR="$OWNER_HOME"
-if { [ "$HOME_ACCESS" = 1 ] || [ "$home_covered" = 1 ]; } && [ -d "$OWNER_HOME_DIR" ] && [ "$OWNER_HOME_DIR" != / ]; then
+if [ "$SVC_USER" = "$OWNER" ]; then
+  echo "The dashboard runs as $OWNER and needs no extra permissions here."
+elif { [ "$HOME_ACCESS" = 1 ] || [ "$home_covered" = 1 ]; } && [ -d "$OWNER_HOME_DIR" ] && [ "$OWNER_HOME_DIR" != / ]; then
   d="$(dirname "$OWNER_HOME_DIR")"
   while [ "$d" != "/" ]; do grant_traverse "$d"; d="$(dirname "$d")"; done
   getfacl -p "$OWNER_HOME_DIR" 2>/dev/null | grep -q "^default:user:$SVC_USER:rwx" && first=0 || first=1
@@ -436,8 +484,7 @@ if { [ "$HOME_ACCESS" = 1 ] || [ "$home_covered" = 1 ]; } && [ -d "$OWNER_HOME_D
     setfacl -R -d -m "u:$SVC_USER:rwX" "$OWNER_HOME_DIR"
   fi
   # Always (also on later runs): folders and files with credentials stay locked for the service
-  for sec in .ssh .gnupg .aws .kube .docker .password-store .netrc .vscode .vscode-server .vscode-cli .code .mozilla .config/gh .config/rclone \
-             .config/google-chrome .config/chromium .bash_history .python_history .lesshst .viminfo .local/share/keyrings; do
+  for sec in "${SECRETS[@]}"; do
     if [ -e "$OWNER_HOME_DIR/$sec" ]; then
       setfacl -R -x "u:$SVC_USER" "$OWNER_HOME_DIR/$sec" 2>/dev/null || true
       [ -d "$OWNER_HOME_DIR/$sec" ] && { setfacl -R -d -x "u:$SVC_USER" "$OWNER_HOME_DIR/$sec" 2>/dev/null || true; }
@@ -534,7 +581,12 @@ fi
 
 phase service
 step "systemd service"
-tmp="$(mktemp)"; sed "s|@PROJECT@|$PROJECT|g" "$PROJECT/server-management.service" > "$tmp"
+if [ "$SWITCH" = 1 ]; then
+  echo "Handing over the data from $OLD_USER to $SVC_USER …"
+  systemctl stop server-management
+  chown -R -h "$SVC_USER:$SVC_GROUP" "$DATA"; chmod 700 "$DATA"
+fi
+tmp="$(mktemp)"; sed -e "s|@PROJECT@|$PROJECT|g" -e "s|@USER@|$SVC_USER|g" -e "s|@GROUP@|$SVC_GROUP|g" "$PROJECT/server-management.service" > "$tmp"
 if ! cmp -s "$tmp" "$UNIT"; then install -m 644 "$tmp" "$UNIT"; systemctl daemon-reload; fi
 rm -f "$tmp"
 if ! systemctl is-active -q server-management && ss -ltn 'sport = :8000' | grep -q LISTEN; then
@@ -551,6 +603,19 @@ systemctl enable server-management >/dev/null 2>&1
 systemctl restart server-management
 sleep 3
 systemctl is-active -q server-management || { journalctl -u server-management -n 25 --no-pager; exit 1; }
+# After switching: take back the file permissions of the previous account (the project owner keeps theirs, network shares need them)
+revoke_old() {
+  local p
+  for p in "${FILE_ROOTS[@]}" "$OWNER_HOME" "$PROJECT"; do
+    if [ "$p" != "$USB_BASE" ]; then setfacl -R -P -x "u:$OLD_USER" "$p"; setfacl -R -P -d -x "u:$OLD_USER" "$p"; fi
+    while [ "$p" != / ]; do setfacl -x "u:$OLD_USER" "$p"; p="$(dirname "$p")"; done
+  done
+  if [ -d /var/lib/libvirt/iso ]; then setfacl -x "u:$OLD_USER" /var/lib/libvirt/iso; fi
+}
+if [ "$SWITCH" = 1 ] && [ "$OLD_USER" != "$OWNER" ] && id "$OLD_USER" >/dev/null 2>&1; then
+  echo "Taking back the file permissions of $OLD_USER (can take a while with many files) …"
+  revoke_old 2>/dev/null || warn "Some file permissions of $OLD_USER could not be taken back."
+fi
 
 phase web
 step "Address and Caddy"
@@ -597,6 +662,14 @@ summary() {
   if [ "$FIRST_INSTALL" = 1 ]; then
     echo "Your browser will show a certificate warning. That is expected; the README explains how to remove it."
     echo "Reserve $IP for this machine in your router. If the address changes, run sudo ./install.sh again."
+  fi
+  if [ "$SWITCH" = 1 ]; then
+    echo "The dashboard now runs as $SVC_USER."
+    if [ "$OLD_USER" = "$SVC_DEFAULT" ]; then
+      echo "The user $OLD_USER is no longer needed. It was kept because files may still belong to it. To list them:"
+      echo "  sudo find / -xdev -user $OLD_USER"
+      echo "To remove the user and its home folder: sudo userdel -r $OLD_USER"
+    fi
   fi
   if command -v ufw >/dev/null && ufw status | grep -q 'Status: active' && ! web_port_open; then
     echo "The firewall seems to block the dashboard for other devices. To open it for your home network:"

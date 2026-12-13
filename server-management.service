@@ -3,8 +3,8 @@ Description=Server Management Dashboard (FastAPI)
 After=network.target
 
 [Service]
-User=dashboard
-Group=dashboard
+User=@USER@
+Group=@GROUP@
 WorkingDirectory=@PROJECT@/backend
 EnvironmentFile=-/var/lib/server-management/.env
 Environment=SM_DATA_DIR=/var/lib/server-management

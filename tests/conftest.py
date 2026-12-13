@@ -28,6 +28,17 @@ for d in (DATA, STORAGE, ADMIN_ONLY, SECRET, BIN, FAKE_DIR, ISO_DIR, CONF):
 
 (BIN / "sudo").write_text('#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n')
 (BIN / "sudo").chmod(0o755)
+# Like su: asks on the terminal, then runs a shell. SU_MODE=stubborn ignores the hang-up of the terminal.
+(BIN / "su").write_text(f"""#!/bin/bash
+echo "$*" >> {SANDBOX}/su-calls
+printf 'Password: '
+read -rs pw || exit 1
+[ "$pw" = right ] || {{ echo; echo 'su: Authentication failure'; exit 1; }}
+echo; echo "shell of $2"
+[ ! -e {SANDBOX}/su-stubborn ] || {{ trap '' HUP; exec sleep 8; }}
+exec /bin/bash --norc
+""")
+(BIN / "su").chmod(0o755)
 helper = FAKES / "fake_helper.py"
 helper.chmod(helper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 for h in HELPERS:
@@ -43,7 +54,7 @@ os.environ.update({
     "SM_DATA_DIR": str(DATA), "ADMIN_PASSWORD": ADMIN_PW, "JWT_SECRET": "test-secret-" + "x" * 40,
     "SM_FILES_CONFIG": str(CONF / "files.json"), "SM_SHARES_STATE": str(CONF / "shares.json"),
     "SM_FEATURES_CONFIG": str(CONF / "features.json"), "SM_ISO_DIR": str(ISO_DIR),
-    "SM_SUDO_BIN": str(BIN / "sudo"), "SM_ADMIN_HELPER": str(BIN / "sm-admin"), "SM_HELPER": str(BIN / "sm-systemctl"),
+    "SM_SU_BIN": str(BIN / "su"), "SM_SUDO_BIN": str(BIN / "sudo"), "SM_ADMIN_HELPER": str(BIN / "sm-admin"), "SM_HELPER": str(BIN / "sm-systemctl"),
     "SM_SYSTEMCTL_BIN": str(BIN / "systemctl"), "SM_POWER_HELPER": str(BIN / "sm-power"),
     "SM_SHARE_HELPER": str(BIN / "sm-share"), "SM_DRIVE_HELPER": str(BIN / "sm-drive"), "SM_FW_HELPER": str(BIN / "sm-fw"),
     "SM_SCHED_FILE": str(SANDBOX / "scheduled"), "SM_REBOOT_FILE": str(SANDBOX / "reboot-required"),

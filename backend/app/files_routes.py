@@ -25,8 +25,9 @@ PROJECT = Path(__file__).resolve().parents[2]
 LIST_LIMIT = 5000
 MIN_FREE = 256 * 1024 * 1024
 CHUNK = 1024 * 1024
-PERM = ("Keine Berechtigung: Der Dienst läuft als Benutzer „dashboard“ und darf hier nicht zugreifen. "
-        "Für die Speicherorte setzt „sudo ./install.sh“ die Rechte; für andere Ordner z. B. „sudo setfacl -R -m u:dashboard:rwX <Ordner>“.")
+SERVICE_USER = pwd.getpwuid(os.getuid()).pw_name
+PERM = (f"Keine Berechtigung: Der Dienst läuft als Benutzer „{SERVICE_USER}“ und darf hier nicht zugreifen. "
+        f"Für die Speicherorte setzt „sudo ./install.sh“ die Rechte; für andere Ordner z. B. „sudo setfacl -R -m u:{SERVICE_USER}:rwX <Ordner>“.")
 
 Path_ = Annotated[str, StringConstraints(min_length=1, max_length=4096)]
 Name = Annotated[str, StringConstraints(min_length=1, max_length=255)]
@@ -66,7 +67,7 @@ def load_cfg():
 def eff(user):
     """Wirksame Konfiguration für diesen Benutzer. Operatoren sehen nur die Speicherorte (roots); Admins zusätzlich
     admin_roots (Standard: das ganze System "/"). Geschrieben wird immer als Dienstbenutzer: es gelten die normalen
-    Dateirechte, ein Admin kann also nur ändern, was „dashboard“ ändern darf."""
+    Dateirechte, ein Admin kann also nur ändern, was der Dienstbenutzer ändern darf."""
     c = load_cfg()
     if user.get("role") != "admin" or not c["admin_roots"]:
         return {**c, "all_roots": set(c["roots"]), "base": c["roots"], "slash": False}

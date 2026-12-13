@@ -53,12 +53,21 @@ class Answers:
         self.features = {f["id"]: f["on"] for f in p["features"]}
         self.roots = list(p["roots"])
         self.home_access = p["home_access"]
+        self.user = p["service_user"]
         self.ip = p["ip"]
         self.password = ""
 
     def home_covered(self):
         home = os.path.realpath(self.probe["home"])
         return any(inside(home, os.path.realpath(r)) for r in self.roots)
+
+    def accounts(self):
+        """Accounts the dashboard can run as: the separate user, the project owner, and another one chosen with SM_USER."""
+        p = self.probe
+        return [u for u in dict.fromkeys([p["service_default"], p["owner"], p["service_user"]]) if u]
+
+    def runs_as_owner(self):
+        return self.user == self.probe["owner"] and self.user != self.probe["service_default"]
 
     def packages(self):
         out = list(self.probe["base"])
@@ -82,7 +91,7 @@ class Answers:
 
     def env(self):
         return {"SM_FEATURES": ",".join(k for k, on_ in self.features.items() if on_), "FILES_ROOTS": ":".join(self.roots),
-                "FILES_HOME_ACCESS": "1" if self.home_access else "0", "SM_IP": self.ip}
+                "FILES_HOME_ACCESS": "1" if self.home_access else "0", "SM_IP": self.ip, "SM_USER": self.user}
 
 
 class Choice(Static, can_focus=True):
@@ -277,6 +286,11 @@ class Files(Page):
         yield Static("Home folder", classes="title later")
         yield Choice(f"Open {self.a.probe['home']} in the dashboard", on=self.a.home_access, id="home")
         yield Static("", id="homenote", classes="note", markup=False)
+        yield Static("Account that runs the dashboard", classes="title later")
+        for u in self.a.accounts():
+            own = u != self.a.probe["service_default"]
+            yield Choice(f"Account {u}" if own else f"Separate user {u}", "no extra user" if own else "recommended", u == self.a.user, group="user", value=u)
+        yield Static("", id="usernote", classes="note", markup=False)
 
     def on_mount(self):
         self.query_one("#add").focus()
@@ -284,9 +298,15 @@ class Files(Page):
 
     def refresh_home(self):
         covered = self.a.home_covered()
-        self.query_one("#home").display = not covered
+        owner = self.a.runs_as_owner()
+        self.query_one("#home").display = not covered and not owner
+        self.query_one("#usernote", Static).update(
+            "A bug in the website can't directly reach your own files." if self.a.user == self.a.probe["service_default"]
+            else f"The website can then reach everything {self.a.user} can, and every program run by {self.a.user} can use the dashboard's "
+                 "root helpers without a password.")
         self.query_one("#homenote", Static).update(
             f"{self.a.probe['home']} is already part of the folders above." if covered
+            else f"Admins can open {self.a.probe['home']}, because the dashboard runs as {self.a.user}." if owner
             else "Admins only. Passwords and keys (.ssh, .gnupg, browser profiles …) stay locked.")
 
     def remove_folder(self, w):
@@ -329,6 +349,12 @@ class Files(Page):
     @on(Choice.Picked, "#home")
     def home(self, m):
         self.a.home_access = m.choice.on
+
+    @on(Choice.Picked)
+    def account(self, m):
+        if m.choice.group == "user":
+            self.a.user = m.choice.value
+            self.refresh_home()
 
     def save(self):
         if not self.add_folder():
@@ -426,7 +452,8 @@ class Review(Page):
         a, p = self.a, self.a.probe
         self.todo = a.problem()
         rows = [("Features", ", ".join(NAMES.get(k, k) for k, v in a.features.items() if v) or "none"), ("Folders", "\n".join(a.roots) or "none")]
-        rows.append(("Home folder", "part of the folders above" if a.home_covered() else f"{p['home']} open to admins" if a.home_access else "not accessible"))
+        rows.append(("Home folder", "part of the folders above" if a.home_covered() else f"{p['home']} open to admins" if a.home_access or a.runs_as_owner() else "not accessible"))
+        rows.append(("Runs as", a.user if a.user != p["service_default"] else f"separate user {a.user}"))
         rows.append(("Address", a.ip or "none"))
         if a.first:
             rows.append(("Password", "your own" if a.password else "created and shown at the end"))

@@ -75,10 +75,6 @@ EN = {
     "Aktion fehlgeschlagen": "Action failed",
     "Ungültiger Ordnerpfad": "Invalid folder path",
     "Ungültiger Aufruf": "Invalid call",
-    "Keine Berechtigung: Der Dienst läuft als Benutzer „dashboard“ und darf hier nicht zugreifen. "
-    "Für die Speicherorte setzt „sudo ./install.sh“ die Rechte; für andere Ordner z. B. „sudo setfacl -R -m u:dashboard:rwX <Ordner>“.":
-        "Not permitted: the service runs as user “dashboard” and may not access this. "
-        "“sudo ./install.sh” sets the permissions for the locations; for other folders use e.g. “sudo setfacl -R -m u:dashboard:rwX <folder>”.",
     "Ungültiger Name (keine Schrägstriche, keine Steuerzeichen, kein Leerzeichen am Rand)":
         "Invalid name (no slashes, no control characters, no leading or trailing spaces)",
     "Ungültiger Pfad": "Invalid path",
@@ -225,6 +221,9 @@ EN = {
 
 # Meldungen mit eingesetzten Werten: (Muster, englische Vorlage mit \1, \2 …)
 PATTERNS = [(re.compile(p, re.S), e) for p, e in [
+    ('^Keine Berechtigung: Der Dienst läuft als Benutzer „(.*?)“ und darf hier nicht zugreifen\\. Für die Speicherorte setzt .*$',
+     'Not permitted: the service runs as user “\\1” and may not access this. “sudo ./install.sh” sets the permissions for the locations; '
+     'for other folders use e.g. “sudo setfacl -R -m u:\\1:rwX <folder>”.'),
     ('^VM „(.*)“ gelöscht$', 'VM “\\1” deleted'),
     ('^VM „(.*)“ gelöscht, (\\d+) Festplatte\\(n\\) entfernt$', 'VM “\\1” deleted, \\2 disk(s) removed'),
     ('^VM „(.*)“ gelöscht, (\\d+) Festplatte\\(n\\) entfernt; behalten \\(außerhalb von (\\S+) oder noch benutzt\\): (.*)$', 'VM “\\1” deleted, \\2 disk(s) removed; kept (outside \\3 or still in use): \\4'),

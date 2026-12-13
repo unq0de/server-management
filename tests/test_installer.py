@@ -1,6 +1,6 @@
 """install.sh and its terminal interface. The interface is driven by Textual's test pilot with a fake engine. The real
 script also runs completely in a sandbox copy: paths redirected into a temporary folder, system commands replaced."""
-import asyncio, fcntl, json, os, pty, re, select, shutil, sqlite3, stat, struct, subprocess, sys, termios, time
+import asyncio, fcntl, grp, json, os, pty, pwd, re, select, shutil, sqlite3, stat, struct, subprocess, sys, termios, time
 import pytest
 from conftest import ROOT
 
@@ -35,7 +35,8 @@ def probe(tmp, first=True, **kw):
     feats = [("shares", True, ["samba"]), ("drives", True, []), ("firewall", True, []), ("vms", False, ["libvirt-clients"] * 1), ("tunnel", False, [])]
     return {"features": [{"id": i, "label": i, "on": on, "packages": p} for i, on, p in feats], "addresses": [{"ip": "192.168.1.10", "dev": "eno1"}],
             "base": ["docker.io"] if first else [], "roots": [str(tmp / "files")], "compose_missing": False, "code_missing": True, "kvm_missing": False,
-            "ip": "192.168.1.10", "home": str(tmp / "home"), "project": str(tmp), "home_access": True, "first_install": first, **kw}
+            "ip": "192.168.1.10", "home": str(tmp / "home"), "project": str(tmp), "home_access": True, "first_install": first,
+            "service_user": "dashboard", "service_default": "dashboard", "owner": "max", **kw}
 
 
 def make(tmp, p, script="", **kw):
@@ -143,6 +144,28 @@ def test_change_settings_and_cancel(tmp_path, capsys):
     assert app.proc is None and ui.report(app) == 130 and "Cancelled" in capsys.readouterr().out
 
 
+def test_account_that_runs_the_dashboard(tmp_path):
+    app = make(tmp_path, probe(tmp_path), "ev start packages; ev end")
+
+    async def steps(p):
+        await p.press("enter"); await p.pause()
+        picks = [c for c in app.screen.query(ui.Choice) if c.group == "user"]
+        assert [(c.value, c.on) for c in picks] == [("dashboard", True), ("max", False)]
+        picks[1].focus()
+        await p.press("space"); await p.pause()
+        assert app.screen.query_one("#home").display is False and "runs as max" in str(app.screen.query_one("#homenote").render())
+        assert "root helpers" in str(app.screen.query_one("#usernote").render())
+        await p.press("enter"); await p.pause()
+        await p.press("enter"); await p.pause()
+        assert isinstance(app.screen, ui.Review) and "max" in [str(w.render()) for w in app.screen.query(".v")]
+        await p.press("enter")
+        await finished(app, p)
+    drive(app, steps)
+    assert "SM_USER=max" in (tmp_path / "env").read_text()
+    assert ui.Answers(probe(tmp_path, owner="")).accounts() == ["dashboard"]
+    assert ui.Answers(probe(tmp_path, service_user="eva")).accounts() == ["dashboard", "max", "eva"]
+
+
 def test_home_inside_a_storage_folder(tmp_path):
     (tmp_path / "home").mkdir()
     app = make(tmp_path, probe(tmp_path, roots=[str(tmp_path)]))
@@ -221,7 +244,7 @@ def test_pages_fit(tmp_path, size):
 
 
 STUBS = {
-    "id": 'case "$*" in -u) echo 0 ;; -gn*) /usr/bin/id -gn ;; *) exit 0 ;; esac',
+    "id": 'if [ "$*" = -u ]; then echo 0; else exec /usr/bin/id "$@"; fi',
     "sudo": '[ "$1" = -u ] && shift 2; exec "$@"',
     "install": 'a=(); while [ $# -gt 0 ]; do case "$1" in -o|-g) shift ;; *) a+=("$1") ;; esac; shift; done; exec /usr/bin/install "${a[@]}"',
     "setfacl": 'for x in "$@"; do case "$x" in "$SBX"*) ;; /*) exit 0 ;; esac; done; exec /usr/bin/setfacl "$@"',
@@ -258,7 +281,7 @@ def box(tmp_path):
     files = {venv / "python": f'#!/bin/bash\nexec {sys.executable} "$@"\n', venv / "pip": "#!/bin/bash\n"}
     files |= {proj / "backend" / f"sm-{h}": "#!/bin/bash\necho '{\"message\": \"ok\"}'\n" for h in ("systemctl", "power", "admin", "share", "drive", "fw")}
     files |= {sbx / "bin" / n: f'#!/bin/bash\necho "{n} $*" >> {sbx}/calls\n{body}\n' for n, body in STUBS.items()}
-    text = (ROOT / "install.sh").read_text().replace("SVC_USER=dashboard", "SVC_USER=nobody").replace("os.chown(path, 0, 0)", "0")
+    text = (ROOT / "install.sh").read_text().replace("SVC_DEFAULT=dashboard", "SVC_DEFAULT=nobody").replace("os.chown(path, 0, 0)", "0")
     text = re.sub(r"(?<![\w@}/])/(etc/server-management|etc/systemd/system|var/(?:lib|log|cache)/|run/|usr/local/sbin|media/usb)", rf"{sbx}/\1", text)
     files[proj / "install.sh"] = text
     for p, t in files.items():
@@ -330,7 +353,7 @@ def test_firewall_hint_only_if_the_dashboard_is_blocked(box, rule, hint):
     src = (ROOT / "install.sh").read_text()
     body = src[src.index("web_port_open() {"):src.index('if [ "$MODE" = engine ]; then  # shown by')]
     (box.root / "bin/ufw").write_text(f"#!/bin/bash\necho 'Status: active'; echo 'Default: deny (incoming), allow (outgoing)'; echo '{rule}'\n")
-    p = subprocess.run(["bash", "-c", "set -euo pipefail\nIP=192.168.1.10 LAN=192.168.1.0/24 FIRST_INSTALL=0 ADMIN_PW=\n" + body + "summary"], env=box.env, capture_output=True, text=True)
+    p = subprocess.run(["bash", "-c", "set -euo pipefail\nIP=192.168.1.10 LAN=192.168.1.0/24 FIRST_INSTALL=0 ADMIN_PW= SWITCH=0\n" + body + "summary"], env=box.env, capture_output=True, text=True)
     assert p.returncode == 0 and ("sudo ufw allow" in p.stdout) is hint, p.stdout + p.stderr
 
 
@@ -351,6 +374,65 @@ def test_home_access_is_taken_back_and_remembered(box):
     assert json.loads((box.root / "etc/server-management/install.json").read_text())["home_access"] is False
     assert box.engine()[0].returncode == 0 and "nobody" not in box.acl("home/docs/a")
     assert box.engine(FILES_HOME_ACCESS="1")[0].returncode == 0 and "user:nobody:rw" in box.acl("home/docs/a")
+
+
+ME = pwd.getpwuid(os.getuid()).pw_name
+
+
+def installed(box):
+    etc = box.root / "etc"
+    unit = (etc / "systemd/system/server-management.service").read_text()
+    return (re.search(r"^User=(.*)", unit, re.M)[1], re.search(r"^Group=(.*)", unit, re.M)[1],
+            json.loads((etc / "server-management/install.json").read_text())["service_user"],
+            json.loads((etc / "server-management/files.json").read_text())["exclude"])
+
+
+def test_existing_account_instead_of_the_separate_user(box):
+    (box.root / "calls").write_text("")
+    p, _ = box.engine(SM_USER=ME)
+    assert p.returncode == 0, p.stdout + p.stderr
+    user, group, saved, exclude = installed(box)
+    assert (user, group, saved) == (ME, grp.getgrgid(os.getgid()).gr_name, ME)
+    for secret in (".ssh", ".gnupg", ".config/gh", ".bash_history"):
+        assert str(box.root / "home" / secret) in exclude
+    calls = (box.root / "calls").read_text()
+    assert "useradd" not in calls and "usermod" not in calls and "nobody" not in box.acl("home/docs/a")
+    assert json.loads(box.sh("--probe").stdout)["service_user"] == ME
+    assert box.engine()[0].returncode == 0 and installed(box)[0] == ME
+
+
+def test_switching_the_account_and_back(box):
+    assert box.engine(PW)[0].returncode == 0
+    assert installed(box)[:3] == ("nobody", grp.getgrgid(pwd.getpwnam("nobody").pw_gid).gr_name, "nobody") and not any(".ssh" in x for x in installed(box)[3])
+    data = box.root / "var/lib/server-management"
+    db = (data / "app.db").read_bytes()
+    for to, old in ((ME, "nobody"), ("nobody", ME)):
+        (box.root / "calls").write_text("")
+        p, _ = box.engine(SM_USER=to)
+        assert p.returncode == 0, p.stdout + p.stderr
+        calls = (box.root / "calls").read_text().splitlines()
+        stop, own, start = (next(i for i, c in enumerate(calls) if c.startswith(x)) for x in ("systemctl stop server-management", "chown -R -h " + to, "systemctl restart server-management"))
+        assert stop < own < start and installed(box)[0] == to and (data / "app.db").read_bytes() == db
+        result = (box.run_dir / "result").read_text()
+        assert f"now runs as {to}" in result and ("userdel -r nobody" in result) is (old == "nobody") and not any(c.startswith("userdel") for c in calls)
+        for f in ("home/docs/a", "home/files/data/b", "home/files/sm/install.sh", "home"):
+            assert ("nobody" in box.acl(f)) is (to == "nobody"), (to, f, box.acl(f))
+        assert "nobody" not in box.acl("home/.ssh/key")
+    assert box.engine()[0].returncode == 0 and "now runs as" not in (box.run_dir / "result").read_text()
+
+
+@pytest.mark.parametrize("name", ["root", "daemon", "nosuchuser", "-c", "a b", "x;id"])
+def test_refused_accounts(box, name):
+    for p in (box.sh("--yes", SM_USER=name), box.sh("--probe", SM_USER=name)):
+        assert p.returncode == 1 and "SM_USER:" in p.stderr, p.stderr
+    assert not (box.root / "etc/server-management").exists()
+
+
+def test_saved_account_that_is_gone(box):
+    (box.root / "etc/server-management").mkdir()
+    (box.root / "etc/server-management/install.json").write_text('{"service_user": "nosuchuser"}')
+    p = box.sh("--probe")
+    assert p.returncode == 0 and json.loads(p.stdout)["service_user"] == "nobody" and "does not exist" in p.stderr
 
 
 def test_engine_refuses_system_folders(box):
@@ -426,6 +508,7 @@ def test_whole_way_in_a_terminal(box_ui):
 def test_falls_back_to_plain_questions(box):
     (box.root / "bin/python3").write_text('#!/bin/bash\n[ "$1 $2" = "-m venv" ] && exit 1\nexec /usr/bin/python3 "$@"\n')
     (box.root / "bin/python3").chmod(0o755)
-    rc, out = in_terminal(box, [("Set up Network shares", "n\r")] + [("Set up", "\r")] * 4)
+    rc, out = in_terminal(box, [("Set up Network shares", "n\r")] + [("Set up", "\r")] * 4 + [("Use the separate user", "n\r")])
     assert rc == 0 and "Continuing with plain questions" in out and "==> Done" in out, out[-3000:]
     assert json.loads((box.root / "etc/server-management/features.json").read_text())["shares"] is False
+    assert installed(box)[0] == ME

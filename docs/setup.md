@@ -15,7 +15,7 @@ If the warning stays, click "Advanced": the error code (e.g. `SEC_ERROR_UNKNOWN_
 
 ## What the installer puts on your server
 
-A system user called `dashboard`, a Python environment in the project folder, a systemd service, helper scripts in `/usr/local/sbin` with a sudoers file, access rights (ACLs) on the storage folders, and a Caddy container for HTTPS. Docker is installed if it's missing, because Caddy runs in it. Depending on what you choose, these packages are added:
+A system user called `dashboard` (unless you choose an existing account, see [below](#which-account-runs-the-dashboard)), a Python environment in the project folder, a systemd service, helper scripts in `/usr/local/sbin` with a sudoers file, access rights (ACLs) on the storage folders, and a Caddy container for HTTPS. Docker is installed if it's missing, because Caddy runs in it. Depending on what you choose, these packages are added:
 
 | Feature | Key | Packages |
 |---|---|---|
@@ -26,6 +26,23 @@ A system user called `dashboard`, a Python environment in the project folder, a 
 | VS Code Tunnel | `tunnel` | VS Code CLI, downloaded from code.visualstudio.com |
 
 The log is in `/var/log/server-management-install.log`. If you let the installer generate the first password, it's also in the service log: `sudo journalctl -u server-management | grep "FIRST START"`. Change it after signing in.
+
+## Which account runs the dashboard
+
+The installer asks this on the "Files" page. The separate user `dashboard` is the default and the safer choice. If you don't want an extra user on your system, use your own account instead:
+
+| | Separate user `dashboard` | Existing account |
+|---|---|---|
+| Extra Linux user | yes | no |
+| A bug in the website can reach | the storage folders, and your home folder if you opened it to admins | everything the account can |
+| SSH keys and other credentials in the home folder | blocked by file permissions | blocked only by the dashboard's own rules |
+| Root helpers without a password | only for `dashboard` | for every program that runs under the account |
+| Terminal without a password | yes, as `dashboard` | no, every account asks |
+| Admins can open the home folder | your choice | always |
+
+Think about the root helpers before you choose your own account. They can install packages, so any program running under it could become root without asking for your password.
+
+You can switch later: run `sudo ./install.sh`, choose "Change settings" and pick the other account, or set `SM_USER`. Users, settings and the audit log are kept. The old `dashboard` user is not deleted, because files may still belong to it; the installer shows how to find them and how to remove the user.
 
 ## Changing settings
 
@@ -44,8 +61,9 @@ Variables for installations without questions, e.g. `SM_FEATURES="shares,firewal
 |---|---|---|
 | `SM_FEATURES` | shares, drives, firewall, plus what is already installed | features to set up, comma-separated; empty = none. Setting it skips the interface |
 | `SM_IP` | detected | address under which the dashboard is reachable |
+| `SM_USER` | `dashboard` | account that runs the dashboard: `dashboard` for the separate user, or the name of an existing normal account. `root` and system accounts are refused |
 | `FILES_ROOTS` | folder above the project | storage folders of the file browser, separated by `:`. System folders are refused |
-| `FILES_HOME_ACCESS` | `1` | `0` = admins cannot open the home folder of the project owner in the file browser |
+| `FILES_HOME_ACCESS` | `1` | `0` = admins cannot open the home folder of the project owner in the file browser. Has no effect if the dashboard runs as that account |
 
 ## Service settings (`.env`)
 
