@@ -30,8 +30,20 @@ def drv(runner, monkeypatch, tmp_path):
     monkeypatch.setattr(D, "SVC_USER", grp.getgrgid(os.getgid()).gr_name)
     monkeypatch.setattr(D, "run", runner)
     monkeypatch.setattr(D, "mounts", lambda: dict(mounts))
-    monkeypatch.setattr(D, "usb_port", lambda disk: ("4-4", "/sys/devices/pci0000:00/0000:00:14.0/usb4/4-0:1.0/usb4-port4"))
-    runner.on(["/usr/bin/lsblk"], lsblk(("sdb1", "exfat", "STICK", "AAAA-BBBB", 16_000_000_000)))
+    sysfs = tmp_path / "sys"
+    for disk, dev in (("sda", "ata1"), ("sdb", "usb4/4-4")):
+        (sysfs / "devices" / dev / "block" / disk / f"{disk}1/holders").mkdir(parents=True)
+        (sysfs / "block").mkdir(exist_ok=True)
+        (sysfs / "block" / disk).symlink_to(sysfs / "devices" / dev / "block" / disk)
+    (sysfs / "usb/4-4").mkdir(parents=True)
+    (sysfs / "usb/4-4/authorized").write_text("1")
+    (sysfs / "scsi_disk/2:0:0:0/device/block/sdb").mkdir(parents=True)
+    for name, d in (("BLOCK", "block"), ("USB_SYS", "usb"), ("SCSI_DISK", "scsi_disk")):
+        monkeypatch.setattr(D, name, sysfs / d)
+    monkeypatch.setattr(D.time, "sleep", lambda s: None)
+    runner.sysfs, runner.auth = sysfs, sysfs / "usb/4-4/authorized"
+    present = lsblk(("sdb1", "exfat", "STICK", "AAAA-BBBB", 16_000_000_000))
+    runner.on(["/usr/bin/lsblk"], lambda a: (0, present if runner.auth.read_text() == "1" else '{"blockdevices": []}', ""))
 
     def do_mount(args):
         mounts[args[-2]] = (args[-1], ",ro" in args[-3] or args[-3].endswith("ro"))
@@ -121,20 +133,52 @@ def test_target_dir_names(drv):
     assert os.path.basename(b) == "X-2" and a != b
 
 
-def test_eject_and_remember(drv):
-    D.do_mount("sdb1")
-    drv.on(["/usr/bin/umount"], lambda a: (drv.mounts.pop("/dev/sdb1"), (0, "", ""))[1])
-    r = D.do_eject("sdb1")
-    assert r == {"message": "Laufwerk kann jetzt abgezogen werden", "powered_off": True}
-    assert drv.find("/usr/bin/sync") and drv.find("/usr/bin/udisksctl", "power-off", "-b", "/dev/sdb")
+def eject(drv, name="sdb1"):
+    D.do_mount(name)
+    drv.on(["/usr/bin/umount"], lambda a: (drv.mounts.pop(f"/dev/{name}"), (0, "", ""))[1])
+    return D.do_eject(name)
+
+
+def test_eject_and_mount_again(drv):
+    assert eject(drv) == {"message": "Laufwerk kann jetzt abgezogen werden", "disconnected": True}
+    assert drv.find("/usr/bin/sync") and drv.auth.read_text() == "0"
+    assert (drv.sysfs / "scsi_disk/2:0:0:0/manage_system_start_stop").read_text() == "1"
     assert not (drv.base / "STICK").exists()
-    saved = json.loads(D.STATE.read_text())
-    assert saved[0]["name"] == "sdb1" and saved[0]["usbdev"] == "4-4"
-    drv.on(["/usr/bin/lsblk"], json.dumps({"blockdevices": []}))
     lst = D.listing()
-    assert lst[0]["ejected"] is True and lst[0]["mountpoint"] is None
+    assert lst[0]["name"] == "sdb1" and lst[0]["ejected"] is True and lst[0]["mountpoint"] is None and "usbdev" not in lst[0]
+    assert D.do_mount("sdb1")["mountpoint"] == str(drv.base / "STICK") and drv.auth.read_text() == "1"
+    assert "ejected" not in D.listing()[0] and json.loads(D.STATE.read_text()) == []
+
+
+def test_eject_forget(drv):
+    eject(drv)
     D.do_forget("sdb1")
-    assert D.listing() == []
+    assert D.listing() == [] and drv.auth.read_text() == "0"
+
+
+def test_unplugged_drive_drops_from_ejected(drv):
+    eject(drv)
+    drv.auth.rename(drv.auth.with_name("gone"))
+    drv.on(["/usr/bin/lsblk"], '{"blockdevices": []}')
+    assert D.listing() == [] and json.loads(D.STATE.read_text()) == []
+
+
+def test_drive_that_does_not_come_back(drv):
+    eject(drv)
+    drv.on(["/usr/bin/lsblk"], '{"blockdevices": []}')
+    with pytest.raises(D.DriveError, match="meldet sich nicht"):
+        D.do_mount("sdb1")
+
+
+@pytest.mark.parametrize("why", ["card reader", "in use"])
+def test_eject_leaves_shared_and_used_devices_connected(drv, why):
+    if why == "card reader":
+        (drv.sysfs / "devices/usb4/4-4/block/sdc").mkdir()
+        (drv.sysfs / "block/sdc").symlink_to(drv.sysfs / "devices/usb4/4-4/block/sdc")
+    else:
+        (drv.sysfs / "block/sdb/sdb1/holders/dm-0").mkdir()
+    assert eject(drv)["disconnected"] is False and drv.auth.read_text() == "1"
+    assert "ejected" not in D.listing()[0]
 
 
 def test_eject_busy_and_system(drv):
@@ -152,19 +196,19 @@ def test_eject_other_partition_still_mounted(drv):
     D.do_mount("sdb1"); D.do_mount("sdb2")
     drv.on(["/usr/bin/umount"], lambda a: (drv.mounts.pop("/dev/sdb1"), (0, "", ""))[1])
     r = D.do_eject("sdb1")
-    assert r["powered_off"] is False and not drv.find("/usr/bin/udisksctl")
+    assert r["disconnected"] is False and drv.auth.read_text() == "1"
 
 
 def test_replugged_drive_drops_from_ejected(drv):
     D.save_ejected([{"name": "sdb1", "disk": "sdb", "label": "STICK", "uuid": "AAAA-BBBB", "fstype": "exfat", "size": 1, "model": "",
-                     "usbdev": "9-9", "port": "/sys/x"}])
+                     "usbdev": "4-4"}])
     assert [x["name"] for x in D.listing()] == ["sdb1"] and "ejected" not in D.listing()[0]
     assert json.loads(D.STATE.read_text()) == []
 
 
-def test_power_on_requires_valid_port(drv):
-    with pytest.raises(D.DriveError, match="USB-Port nicht gefunden"):
-        D.power_on({"port": "/etc/passwd", "uuid": "", "label": "", "size": 1})
+def test_usb_device_names_are_checked(drv):
+    for bad in ("", None, "../../etc", "4-4/../x"):
+        assert D.authorize(bad, False) is False and D.disconnected(bad) is False
 
 
 def test_cleanup_removes_empty_unmounted_dirs(drv, monkeypatch):

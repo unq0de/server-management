@@ -1,3 +1,4 @@
+import socket
 import sqlite3
 import time
 from typing import Annotated, Literal
@@ -30,6 +31,9 @@ class PwChangeIn(BaseModel):
 
 class PwIn(BaseModel):
     password: Pw
+
+class ServerNameIn(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=40, pattern=r"^[^\x00-\x1f\x7f]*$")]
 
 
 @r.post("/auth/login")
@@ -66,9 +70,26 @@ def _session(tok):
     return {"expires_in": max(0, exp - t), "idle_seconds": TTL, "max_seconds": max(0, at + MAX_SESSION - t)}
 
 
+def server_name():
+    with db() as c:
+        row = c.execute("SELECT value FROM settings WHERE key='server_name'").fetchone()
+    return {"server_name": row["value"] if row else "", "hostname": socket.gethostname()}
+
+
+@r.put("/server-name")
+def set_server_name(body: ServerNameIn, admin=Depends(require("admin"))):
+    with db() as c:
+        if body.name:
+            c.execute("INSERT INTO settings(key,value) VALUES('server_name',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (body.name,))
+        else:
+            c.execute("DELETE FROM settings WHERE key='server_name'")
+    audit(admin["username"], "server_name", "ok", body.name or socket.gethostname())
+    return server_name()
+
+
 @r.get("/auth/me")
 def me(request: Request, user=Depends(current_user)):
-    return {**user, **_session(request.cookies.get(COOKIE)), "features": features()}
+    return {**user, **_session(request.cookies.get(COOKIE)), "features": features(), **server_name()}
 
 
 @r.post("/auth/refresh")

@@ -7,7 +7,7 @@ Skipped when none is found."""
 import asyncio, base64, glob, json, os, shutil, socket, subprocess, tempfile, threading, time, urllib.request
 from pathlib import Path
 import pytest
-from conftest import ADMIN_PW, FAKE, ISO_DIR, ROOT, STORAGE
+from conftest import ADMIN_ONLY, ADMIN_PW, CONF, FAKE, ISO_DIR, ROOT, STORAGE
 
 websockets = pytest.importorskip("websockets")
 
@@ -120,6 +120,9 @@ class Browser:
             meth, p = m.get("method"), m.get("params", {})
             if meth == "Runtime.exceptionThrown":
                 d = p["exceptionDetails"]
+                props = d.get("exception", {}).get("preview", {}).get("properties", [])
+                if [x["name"] for x in props] == ["isFromCancelledTransition"]:  # Alpine: a dialog was closed while still fading in
+                    continue
                 self.problems.append("exception: " + (d.get("exception", {}).get("description") or d.get("text", ""))[:400])
             elif meth == "Runtime.consoleAPICalled" and p["type"] in ("error", "warning", "assert"):
                 text = " ".join(str(a.get("value", a.get("description", ""))) for a in p["args"])
@@ -162,6 +165,267 @@ class Browser:
 
 APP = "Alpine.$data(document.querySelector('[x-data]'))"
 PAGES = ["overview", "files", "shares", "services", "terminal", "maintenance", "power", "firewall", "tunnel", "vms", "users", "audit"]
+
+
+SHARE_STATUS = {"installed": True, "owner": "max", "hosts_allow": ["192.168.1.0/24"], "eligible": ["eva", "max"], "users": ["max"], "active": True,
+                "version": "4.19.5", "map_to_guest": "Bad User", "include": True, "port445": True,
+                "ufw": {"installed": True, "active": True, "allows": True}}
+
+
+async def shares_page(b, out):
+    async def shot(name, w=1400, h=1000):
+        await b.cmd("Emulation.setDeviceMetricsOverride", width=w, height=h, deviceScaleFactor=1, mobile=w < 600)
+        await asyncio.sleep(0.35)
+        (out / f"shr-{name}.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
+        await b.cmd("Emulation.clearDeviceMetricsOverride")
+
+    async def click(sel, text):
+        await b.until(f"""(() => {{ const e = [...document.querySelectorAll({json.dumps(sel)})].find(x => x.offsetParent && x.textContent.trim() === {json.dumps(text)});
+            if (e) e.click(); return !!e }})()""")
+
+    async def fill(sel, value):
+        await b.js(f"(() => {{ const e = document.querySelector({json.dumps(sel)}); e.value = {json.dumps(value)}; e.dispatchEvent(new Event('input')); e.dispatchEvent(new Event('change')) }})()")
+
+    health = "document.querySelector('.page-head .state[x-show*=shares]').innerText.replace(/\\s+/g, ' ').trim()"
+    state = CONF / "shares.json"
+    FAKE.on("sm-share", ["status"], SHARE_STATUS)
+    try:
+        await b.js("location.hash = '#/shares'")
+        await b.until("document.querySelector('.shr .list .empty')?.offsetParent && document.querySelector('.shr .shr-sec')?.offsetParent")
+        await shot("empty")
+        long = str(STORAGE / "e2e" / "a-rather-long-folder-name-for-old-holiday-pictures" / "2019-summer-and-autumn")
+        state.write_text(json.dumps({"shares": [
+            {"name": "Movies", "path": str(STORAGE / "e2e" / "movies"), "access": "guest", "writable": False, "users": [], "comment": "Films for the TV"},
+            {"name": "Documents", "path": str(STORAGE / "e2e" / "docs"), "access": "users", "writable": True, "users": ["max"], "comment": ""},
+            {"name": "Holiday-Pictures", "path": long, "access": "users", "writable": False, "users": ["eva", "max"], "comment": ""}]}))
+        await b.js(f"{APP}.api('/api/links', 'POST', {{ path: {json.dumps(str(STORAGE / 'e2e' / 'notiz.txt'))}, hours: 24, password: 'geheim123' }})")
+        await b.js(f"{APP}.loadShares()")
+        await b.until("document.querySelectorAll('.shr .item').length === 3 && document.querySelectorAll('.shr .shr-sec').length === 2")
+        await click(".shr .row-main b", "Documents")
+        await b.until("document.querySelectorAll('.shr .shr-detail .shr-v').length === 2")
+        win, smb = await b.js("[...document.querySelectorAll('.shr-detail .shr-v')].map(x => x.textContent)")
+        assert win.startswith("\\\\") and win.endswith("\\Documents") and smb.startswith("smb://") and smb.endswith("/Documents"), (win, smb)
+        assert "localhost" not in win + smb
+        assert await b.js(health) == "Sharing is on Only reachable from your home network"
+        for theme in ("light", "dark"):
+            await b.js(f"document.documentElement.dataset.theme = '{theme}'")
+            await shot(f"list-{theme}")
+            await shot(f"phone-{theme}", 390, 1300)
+
+        FAKE.on("sm-share", ["set"], {"message": "ok"})
+        await click(".page-head button", "New share")
+        await b.until(f"{APP}.f.dirs.length > 0")
+        assert not await b.js(f"{APP}.f.open")
+        await fill("#shr-path", str(STORAGE / "e2e") + "/")
+        shown = "[...document.querySelectorAll('#shr-dirs .cb-item')].filter(x => x.offsetParent).map(x => x.textContent.trim()).join()"
+        for x in ("photos", "photos/2024", "music"):
+            (STORAGE / "e2e" / x).mkdir(exist_ok=True)
+        await b.js(f"{APP}._shrDir = null")
+        await fill("#shr-path", str(STORAGE / "e2e") + "/")
+        await b.until(f"{shown} === 'isos,music,photos,notiz.txt5 B'")
+
+        async def key(k):
+            await b.js(f"document.querySelector('#shr-path').dispatchEvent(new KeyboardEvent('keydown', {{ key: '{k}', bubbles: true, cancelable: true }}))")
+            await asyncio.sleep(0.1)
+
+        for theme in ("light", "dark"):
+            await b.js(f"document.documentElement.dataset.theme = '{theme}'")
+            await shot(f"folders-{theme}")
+        await key("ArrowDown"); await key("ArrowDown"); await key("ArrowDown")
+        await key("ArrowRight")
+        await b.until(f"{shown} === '2024'")
+        await key("Escape")
+        assert await b.js(f"[{APP}.dlg.kind, {APP}.f.open, {APP}.f.name]") == ["share", False, "photos"]
+        await fill("#shr-path", str(STORAGE / "e2e") + "/IS")
+        await b.until(f"{shown} === 'isos'")
+        await key("ArrowDown")
+        await key("Enter")
+        assert await b.js(f"[{APP}.f.path, {APP}.f.open, {APP}.f.done]") == [str(STORAGE / "e2e" / "isos"), False, False]
+        assert await b.js("document.querySelector('#shr-name').value") == "isos"
+        assert await b.js(f"[{APP}.f.access, {APP}.f.users.join()]") == ["users", "max"]
+        await shot("dialog")
+        await click(".modal .linkbtn", "Add account")
+        await b.until("!!document.querySelector('#smb-name')")
+        assert await b.js("[...document.querySelectorAll('#smb-name option')].map(o => o.value).join()") == "eva"
+        await shot("account")
+        await click(".modal button", "Cancel")
+        await b.until(f"{APP}.dlg.kind === 'share' && {APP}.f.name === 'isos'")
+        await click(".modal .linkbtn", "Add account")
+        await b.until("!!document.querySelector('#smb-name')")
+        await fill("#smb-pw", "geheimes-passwort")
+        FAKE.on("sm-share", ["user-set"], {"message": "ok"})
+        FAKE.on("sm-share", ["status"], {**SHARE_STATUS, "users": ["eva", "max"]})
+        await click(".modal button", "Save")
+        await b.until(f"{APP}.dlg.kind === 'share' && {APP}.f.users.length === 2")
+        assert await b.js("document.querySelector('#shr-path').value") == str(STORAGE / "e2e" / "isos")
+        assert await b.js("document.querySelectorAll('.modal .chk-row input:checked').length") == 2
+
+        n = len([c for c in FAKE.calls("sm-share") if c["args"][0] == "set"])
+        note = str(STORAGE / "e2e" / "notiz.txt")
+        await fill("#shr-path", str(STORAGE / "e2e") + "/not")
+        await b.until(f"{shown} === 'notiz.txt5 B'")
+        await key("ArrowDown")
+        await key("ArrowRight")
+        assert await b.js(f"{APP}.f.path") == str(STORAGE / "e2e") + "/not"
+        await key("Enter")
+        await b.until("!!document.querySelector('#shr-hours') && !document.querySelector('#shr-name')")
+        assert await b.js(f"{APP}.f.path") == note
+        assert await b.js("document.querySelector('#shr-hours').value") == "24"
+        await fill("#shr-pw", "geheim123")
+        await shot("file")
+        await shot("file-phone", 390, 800)
+        await fill("#shr-path", str(STORAGE / "e2e" / "isos"))
+        await b.until("!document.querySelector('#shr-hours') && !!document.querySelector('#shr-name')")
+        assert await b.js(f"{APP}.f.password") == ""
+        await fill("#shr-path", note)
+        await click(".modal button", "Create link")
+        await b.until(f"{APP}.dlg.kind === 'link' && !!{APP}.f.url")
+        await shot("file-done")
+        link = await b.js(f"{APP}.f.url")
+        code = "document.querySelector('.modal .qr path')?.getAttribute('d') || ''"
+        first = await b.js(code)
+        assert first.count("M") > 200
+        assert await b.js("(() => { const q = document.querySelector('.modal .qr').getBoundingClientRect(), p = document.querySelector('.modal .qr path').getBoundingClientRect(); return Math.abs(q.width - q.height) < 3 && p.width > q.width * 0.7 })()")
+        for theme in ("light", "dark"):
+            await b.js(f"document.documentElement.dataset.theme = '{theme}'")
+            await shot(f"qr-{theme}")
+        await shot("qr-phone", 390, 800)
+        (out / "qr-url.txt").write_text(link)
+        with urllib.request.urlopen(link) as page:
+            assert "notiz.txt" in page.read().decode()
+        await click(".modal button", "Done")
+
+        await b.js(f"{APP}.openLink({{ path: {json.dumps(note)}, dir: false }})")
+        await b.until("!!document.querySelector('#link-hours')")
+        assert await b.js("document.querySelector('#link-hours').value") == "24"
+        await click(".modal button", "Cancel")
+
+        rows = "[...document.querySelectorAll('.shr .entry .btn')].filter(x => x.offsetParent && x.textContent.trim() === 'QR code')"
+        await b.until(f"{rows}.length >= 2")
+        await b.js(f"{rows}[1].click()")
+        await b.until(f"({code}).length > 0 && {APP}.f.title === 'notiz.txt'")
+        assert await b.js(code) != first and await b.js(f"{APP}.f.url") != link
+        await shot("qr-list")
+        await click(".modal button", "Done")
+
+        (STORAGE / "e2e" / "photos" / "cat.txt").write_text("miau")
+        await click(".page-head button", "New share")
+        await b.until(f"{APP}.f.dirs.length > 0")
+        await b.js(f'''(() => {{ const e = document.querySelector('#shr-path'); e.value = {json.dumps(str(STORAGE / "e2e" / "photos" / "cat.txt"))};
+            e.dispatchEvent(new Event('input')); setTimeout(() => e.form.requestSubmit(), 30) }})()''')
+        await b.until(f"{APP}.dlg.kind === 'link' && !!{APP}.f.url")
+        await click(".modal button", "Done")
+        assert len([c for c in FAKE.calls("sm-share") if c["args"][0] == "set"]) == n, "a file must not become a network share"
+
+        (ADMIN_ONLY / "private.txt").write_text("x")
+        await click(".page-head button", "New share")
+        await b.until(f"{APP}.f.dirs.length > 0")
+        await fill("#shr-path", str(ADMIN_ONLY) + "/")
+        await b.until(f"{APP}.f.dirsOf === {json.dumps(str(ADMIN_ONLY) + '/')}")
+        assert "private.txt" in await b.js(shown)
+        await fill("#shr-path", str(ADMIN_ONLY / "private.txt"))
+        await b.until("!!document.querySelector('#shr-hours')")
+        await fill("#shr-path", str(STORAGE / "e2e" / "isos"))
+        await b.until("!!document.querySelector('#shr-name')")
+        await b.js(f"{APP}.f.users = ['max', 'eva']")
+        await fill("#shr-name", "movies")
+        await click(".modal button", "Share")
+        await asyncio.sleep(0.4)
+        assert await b.js(f"{APP}.dlg.kind") == "share" and not await b.js(f"{APP}.f.done")
+        assert len([c for c in FAKE.calls("sm-share") if c["args"][0] == "set"]) == n, "a share with the same name must not be overwritten"
+        await fill("#shr-name", "Images")
+        await click(".modal button", "Share")
+        await b.until(f"{APP}.f.done === true")
+        sent = json.loads([c for c in FAKE.calls("sm-share") if c["args"][0] == "set"][-1]["stdin"])
+        assert (sent["name"], sent["path"], sent["access"], sent["users"]) == ("Images", str(STORAGE / "e2e" / "isos"), "users", ["max", "eva"]), sent
+        await shot("done")
+        await click(".modal button", "Done")
+
+        for change, text in (({"installed": False}, "Samba is missing"), ({"active": False}, "Samba is not running"), ({"port445": False}, "Samba is not answering"),
+                             ({"map_to_guest": "Never"}, "Shares without a password do not work"), ({"ufw": {"installed": True, "active": True, "allows": False}}, "The firewall blocks shares")):
+            FAKE.on("sm-share", ["status"], {**SHARE_STATUS, **change})
+            await b.js(f"{APP}.loadShares()")
+            await b.until(f"{health}.startsWith({json.dumps(text)})")
+        await b.until(f"{health}.endsWith('Open port')")
+        await shot("firewall")
+    finally:
+        state.unlink(missing_ok=True)
+        FAKE.on("sm-share", ["status"], SHARE_STATUS)
+
+
+async def controls(b):
+    """The drawn select list, the account menu and the keyboard handling of dialogs."""
+    async def press(key, mods=0):
+        code = {"Tab": 9, "Enter": 13, "Escape": 27, "ArrowDown": 40}[key]
+        text = {"text": "\r"} if key == "Enter" else {}
+        for kind in ("keyDown", "keyUp"):
+            await b.cmd("Input.dispatchKeyEvent", type=kind, key=key, code=key, windowsVirtualKeyCode=code, modifiers=mods, **(text if kind == "keyDown" else {}))
+        await asyncio.sleep(0.1)
+
+    async def mouse(expr):
+        x, y = await b.js(f"(() => {{ const r = ({expr}).getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2] }})()")
+        for kind in ("mousePressed", "mouseReleased"):
+            await b.cmd("Input.dispatchMouseEvent", type=kind, x=x, y=y, button="left", clickCount=1)
+        await asyncio.sleep(0.1)
+
+    await b.js("i18n.set('en'); location.hash = '#/power'")
+    sel = "[...document.querySelectorAll('.act-ctl select')].find(x => x.offsetParent)"
+    await b.until(f"!!{sel}")
+    await mouse(sel)
+    assert await b.js("document.querySelectorAll('.pop.sel [role=option]').length") == 7
+    await mouse("document.querySelectorAll('.pop.sel [role=option]')[2]")
+    assert await b.js(f"[{APP}.pw.reboot.when, !!document.querySelector('.pop.sel'), document.activeElement === {sel}]") == ["+5", False, True]
+    await press("Enter"); await press("ArrowDown"); await press("Enter")
+    assert await b.js(f"{APP}.pw.reboot.when") == "+15"
+    await press("ArrowDown"); await press("Escape")
+    assert await b.js(f"[{APP}.pw.reboot.when, !!document.querySelector('.pop.sel')]") == ["+15", False]
+    ask = "[...document.querySelectorAll('.act-ctl .btn')].find(x => x.offsetParent)"
+    assert await b.js(f"{ask}.textContent") == "Schedule"
+    await b.js(f"{ask}.focus()")
+    await press("Enter")
+    await b.until(f"{APP}.dlg.kind === 'confirm' && document.activeElement.hasAttribute('data-cancel')")
+    for _ in range(5):
+        await press("Tab")
+        assert await b.js("!!document.activeElement.closest('.modal')"), "Tab must stay inside the dialog"
+    await press("Escape")
+    await b.until(f"!{APP}.dlg.kind && document.activeElement === {ask}")
+    # ejected drive: the name stays readable, "Remove from list" is in the menu and the menu is not cut off
+    await b.js("location.hash = '#/files'")
+    await b.until(f"{APP}.drv.list?.length && {APP}.fs.data && !{APP}.fs.loading")
+    stick = {"name": "sdb1", "disk": "sdb", "label": "STICK", "uuid": "", "fstype": "exfat", "size": 16_000_000_000, "model": "", "mountpoint": None,
+             "readonly": False, "managed": False, "supported": True}
+    FAKE.on("sm-drive", ["list"], {"base": "/media/usb", "drives": [stick | {"ejected": True}]})
+    await b.js(f"{APP}.loadDrives()")
+    await b.until("document.querySelector('.drive .fx-sub')?.textContent === 'Ejected'")
+    assert await b.js("(() => { const n = document.querySelector('.drive .fx-dn span'); return n.textContent === 'STICK' && n.scrollWidth <= n.clientWidth })()")
+    await mouse("document.querySelector('.drive .fx-more')")
+    item = "[...document.querySelectorAll('.drive .pop button')].find(x => x.offsetWidth)"
+    await b.until(f"{item}?.textContent.trim() === 'Remove from list'")
+    await asyncio.sleep(0.2)
+    assert await b.js(f"(() => {{ const e = {item}, r = e.getBoundingClientRect(); return [[r.left + 4, r.top + 4], [r.right - 4, r.bottom - 4]].every(p => e.contains(document.elementFromPoint(...p))) }})()")
+    for _ in range(5):  # reopening quickly must always place the menu on screen
+        await press("Escape")
+        assert await b.js(f"{APP}.pop") is None
+        await mouse("document.querySelector('.drive .fx-more')")
+        await asyncio.sleep(0.15)
+        assert await b.js("(() => { const r = [...document.querySelectorAll('.fx-side .pop')].find(x => x.offsetWidth).getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && document.activeElement.closest('.pop') !== null })()")
+    await press("Escape")
+    assert await b.js(f"{APP}.pop") is None
+    FAKE.on("sm-drive", ["list"], {"base": "/media/usb", "drives": [stick]})
+    for name, shown in (("Attic server", "Attic server"), ("", None)):
+        await b.js("document.querySelector('.brand .btn').click()")
+        await b.until("document.activeElement.id === 'srvname'")
+        await b.js(f"document.activeElement.value = {json.dumps(name)}; document.activeElement.dispatchEvent(new Event('input', {{bubbles: true}}))")
+        await press("Enter")
+        await b.until(f"!{APP}.dlg.kind")
+        assert await b.js("document.querySelector('.brand b').textContent") == (shown or await b.js(f"{APP}._host"))
+        assert (await b.js("document.title")).endswith(shown or await b.js(f"{APP}._host"))
+    theme = await b.js(f"{APP}.theme")
+    await mouse("document.querySelector('.user-btn')")
+    await b.until(f"{APP}.pop === 'user' && document.activeElement.closest('.pop')")
+    await press("Enter")
+    assert await b.js(f"{APP}.theme") != theme and await b.js("document.activeElement.className") == "user-btn"
+    await b.js(f"{APP}.toggleTheme(); {APP}.pw.reboot.when = 'now'")
 
 
 async def scenario(base, out):
@@ -210,12 +474,12 @@ async def scenario(base, out):
                     r = await b.cmd("Page.captureScreenshot", format="png")
                     (out / f"{lang}-{page}.png").write_bytes(base64.b64decode(r["data"]))
             await b.js("i18n.set('en'); location.hash = '#/firewall'")
-            await b.until(f"{APP}.view === 'firewall' && document.querySelectorAll('.fw .vmp-row').length === 2")
-            await b.js("[...document.querySelectorAll('.fw .vmp-name')].find(x => x.textContent.includes('Jellyfin')).click()")
-            await b.until("document.querySelectorAll('.fw .vmp-item.open .fw-rule').length === 1")
+            await b.until(f"{APP}.view === 'firewall' && document.querySelectorAll('.fw .row').length === 2")
+            await b.js("[...document.querySelectorAll('.fw .row-main')].find(x => x.textContent.includes('Jellyfin')).click()")
+            await b.until("document.querySelectorAll('.fw .item.open .fw-rule').length === 1")
             texts = await b.js("[...document.querySelectorAll('.fw .fw-what')].map(x => x.textContent.trim())")
             assert texts == ["Allow from 192.168.1.0/24", "Block all ports from 203.0.113.7"], texts
-            await b.js("document.querySelector('.fw .vmp-item.open .fw-seg button.on').click()")
+            await b.js("document.querySelector('.fw .item.open .fw-seg button.on').click()")
             assert await b.js(f"{APP}.fw.sel") == "8096"
             (out / "fw-open.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
             await b.js("document.querySelector('.fw .fw-addrule').click()")
@@ -223,6 +487,8 @@ async def scenario(base, out):
             assert await b.js(f"[{APP}.fw.form.port, {APP}.fw.form.proto]") == ["8096", "tcp"]
             (out / "dlg-fwrule.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
             await b.js(f"{APP}.dlg = {{ kind: null }}")
+            await shares_page(b, out)
+            await controls(b)
             await b.js("i18n.set('de'); location.hash = '#/vms'")
             await b.until(f"{APP}.view === 'vms' && ({APP}.vms?.length || {APP}.vms?.domains?.length || 0) >= 0")
             await asyncio.sleep(1)
@@ -254,6 +520,25 @@ async def scenario(base, out):
             await b.js(f"{APP}.dlg = {{ kind: null }}")
             await b.js(f"location.hash = '#/files/' + encodeURIComponent({json.dumps(str(STORAGE / 'e2e'))})")
             await b.until(f"({APP}.fs.data?.entries || []).some(e => e.name === 'notiz.txt')")
+            menu = "(() => {{ const r = [...document.querySelectorAll('table.ft tbody tr')].find(x => x.textContent.includes('{}')); r.dispatchEvent(new MouseEvent('contextmenu', {{ bubbles: true, cancelable: true, clientX: 500, clientY: 300 }})) }})()"
+            item = "[...document.querySelectorAll('.pop.ctx button')].find(x => x.offsetParent && x.textContent.trim() === 'Datei teilen')"
+            await b.js(menu.format("notiz.txt"))
+            await b.until(f"!!{item}")
+            await asyncio.sleep(0.3)
+            (out / "ctx-file.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
+            await b.js(f"{item}.click()")
+            await b.until(f"{APP}.dlg.kind === 'link' && {APP}.f.path.endsWith('/notiz.txt')")
+            await asyncio.sleep(0.3)
+            await b.js(f"{APP}.dlg = {{ kind: null }}")
+            await b.js(f"location.hash = '#/files/' + encodeURIComponent({json.dumps(str(ADMIN_ONLY))})")
+            await b.until(f"({APP}.fs.data?.entries || []).some(e => e.name === 'private.txt') && document.querySelector('table.ft').textContent.includes('private.txt')")
+            await b.js(menu.format("private.txt"))
+            await b.until(f"!!{item}")
+            await b.js(f"{item}.click()")
+            await b.until(f"{APP}.dlg.kind === 'link' && {APP}.f.path.endsWith('/private.txt')")
+            await b.js(f"{APP}.saveLink()")
+            await b.until(f"!!{APP}.f.url")
+            await b.js(f"{APP}.dlg = {{ kind: null }}")
             await b.js(f"{APP}.logout()")
             await b.until(f"!{APP}.user")
             await b.js("i18n.set('en')")

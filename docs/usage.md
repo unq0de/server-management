@@ -1,17 +1,18 @@
 # Using the dashboard
 
-What each page does, and what to know about it. Installation and configuration: [README](../README.md).
+What each page does, and what to know about it. Installation: [README](../README.md). Settings: [setup.md](setup.md).
 
 ## Sign-in and general
 - Sign in with username and password. After 5 failed attempts per minute (per IP) sign-in is blocked briefly; successful sign-ins don't count.
 - **Session:** it stays active while you work (clicking, typing, moving the mouse) or while uploads/downloads run. Without activity it expires after 30 minutes; two minutes before, a warning with "Stay signed in" appears at the top. After 24 hours from sign-in you must sign in again. Adjust in `/var/lib/server-management/.env`: `SESSION_IDLE_MINUTES` and `SESSION_MAX_HOURS`. When the session expires, the password is changed or the admin role is removed, the dashboard also closes an open web shell and the live stream (within 30 seconds).
-- Top right: language (EN/DE), theme (dark/light, remembered), **change password** (key icon) and sign out. The dot next to the server name shows whether the live connection is up.
+- Click your name at the bottom of the sidebar for theme (dark/light, remembered), language (EN/DE), **change password** and sign out. "Live" at the top right shows whether the live connection is up.
+- **Server name (admins):** the pencil next to the name at the top left changes it. It appears in the sidebar, the browser tab and, once you have signed in with that browser, on the sign-in page. Left empty, the hostname is shown.
 - On a phone the menu icon at the top left opens the sidebar.
 - You can have several windows open. Sign-in/out and theme are synced between them. Changing a password ends all other sessions of that user.
 - Messages at the bottom right disappear after a few seconds or with X.
 
 ## Overview
-- At the top the live cards with a progress ring and the history of the last minutes. From 75 % a card turns yellow, from 90 % red.
+- At the top CPU, memory, disk and network with the last minutes. From 75 % a value turns amber, from 90 % red.
 - **Quick access:** your favourites with status and buttons, see Services.
 - Below: system info, CPU cores (and temperatures if the server reports sensors), service counters with failed services, RAM, swap and all drives.
 - **Processes:** click a column header to sort (click again to reverse). The search box filters by name, user or PID; the selects filter by user and count (top 10, top 25, all).
@@ -26,8 +27,9 @@ What each page does, and what to know about it. Installation and configuration: 
 
 ## Files (operator and up)
 - Shows the storage locations from `/etc/server-management/files.json`. The default is the folder the project is in (e.g. `~/` for `~/server-management`). To set other or additional locations, use "Change settings" in the installer or `FILES_ROOTS="/home/me/files:/mnt/media" sudo -E ./install.sh` (colon-separated; the setting is kept on later installs).
-- **Whole system (admins only):** admins can navigate the whole file system via the places bar (Files, `/`, `/mnt`, `/media`). Operators stay inside the storage locations. Everything happens with the rights of the service user "dashboard": what it can't read or change is blocked ("Permission denied"). The project and data folders as well as `/proc`, `/sys` and `/dev` are always blocked. Download links and network shares only work inside the storage locations. To turn it off, set `"admin_roots": []` in `/etc/server-management/files.json`. The owner's home folder (places bar "Home") is readable and writable for the service (ACL, applied recursively once); folders with credentials (`.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`, `.vscode*`, `.mozilla`, shell history and others) are excluded. To turn it off, choose "Change settings" in the installer or run `FILES_HOME_ACCESS=0 sudo -E ./install.sh`; this also takes back access granted earlier. To write in a system folder, grant rights explicitly, e.g. `sudo setfacl -R -m u:dashboard:rwX <folder>`.
-- **Places (favourites):** the bar above the path can be customised: "Edit places" shows arrows to move, a pencil (change name and path) and a cross (remove) for each place. The plus icon saves the current folder as a new place; "Restore defaults" resets everything. Each user has their own list, and only folders within the allowed area are possible.
+- **Whole system (admins only):** admins can navigate the whole file system via "Locations" (Files, `/`, `/mnt`, `/media`). Operators stay inside the storage locations. Everything happens with the rights of the service user "dashboard": what it can't read or change is blocked ("Permission denied"). The project and data folders as well as `/proc`, `/sys` and `/dev` are always blocked. Single files and network shares can be shared from anywhere (see below). To turn it off, set `"admin_roots": []` in `/etc/server-management/files.json`. The owner's home folder (location "Home") is readable and writable for the service (ACL, applied recursively once); folders with credentials (`.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`, `.vscode*`, `.mozilla`, shell history and others) are excluded. To turn it off, choose "Change settings" in the installer or run `FILES_HOME_ACCESS=0 sudo -E ./install.sh`; this also takes back access granted earlier. To write in a system folder, grant rights explicitly, e.g. `sudo setfacl -R -m u:dashboard:rwX <folder>`.
+- **Locations:** the list next to the files (on small screens behind the pin button). The star next to the path pins the current folder. The pencil switches to editing: click a name to rename it, drag to reorder, or use the "⋯" menu. Each user has their own list, and only folders within the allowed area are possible.
+- **Actions:** each row has download, share link and "⋯" (all actions, same as a right-click). On a phone everything is under "⋯". "New folder" and "Upload" are at the top right.
 - **Navigation:** click folders, the path bar, filter, sort by column header; "Hidden files" shows dot files. The address (`#/files/…`) remembers the folder; the browser's back button goes back one folder.
 - **Upload:** the button, "Upload folder" or drag files/folders into the window. Up to 4 files are transferred at once; a folder appears as one group with overall progress. No size limit, but 256 MB of free space is always kept. If a file already exists, the transfer list offers "Overwrite" or "Skip" for all affected files. Empty folders are not transferred.
 - **View/play:** clicking a video, audio, image or text file opens a preview (seeking works). Everything else is downloaded. HTML, SVG and PDF are never opened inside the page for security reasons. If the browser can't play a format (e.g. MKV with HEVC), use the network share.
@@ -40,35 +42,43 @@ What each page does, and what to know about it. Installation and configuration: 
 - Long films in the browser keep playing as long as you are active in the dashboard (the session is extended). For very long films on the TV the network share is still the better choice.
 
 ## Network shares (admins only)
-- In **Files**, click the share icon on a folder. Two access modes:
-  - **Everyone on the network, no password, read-only:** ideal for streaming to VLC, Kodi, smart TVs and phones. Writing without a password is not offered: Samba checks guest access against the guest user, so only world-writable folders would work. Newer Windows versions (especially Windows 11 24H2) often refuse guest access; use the mode with sign-in there.
-  - **Sign-in required:** selected share users, optionally with write access ("Access to the destination folder was denied" when creating files almost always means an open, read-only share). Sign in with the username and share password.
-- The **Shares** page shows the Samba status, all shares with copyable addresses (`\\IP\Name` for Windows, `smb://IP/Name` for everything else), lets you edit and remove them, and manages share users (separate passwords for network access, independent of the dashboard login; only normal accounts from UID 1000 can be chosen).
-- **Any folder** on the server can be shared, wherever it is (share icon in the file list, admins only). Restrictions: the dashboard itself (project and data folders) and `/proc`, `/sys`, `/dev`, `/run` are excluded. System folders (`/etc`, `/usr`, `/boot` …) and folders that contain the home folder (including `/`) only work with sign-in and read-only. In every share, credential folders (`.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`, `.vscode*` and others) and, if included, the dashboard code are hidden and blocked. Access runs as the owner: what the owner can't read or change can't be read or changed over the network either.
-- SMB can only share **folders** (SMB has no single-file shares). For single files use download links (see below). The storage location itself (which contains the project) can't be shared; choose subfolders.
+- On the **Shares** page click "New share" and type a folder (subfolders are suggested), or click the share icon on a folder in **Files**. Two access modes:
+  - **Everyone on the home network, read-only:** no password, ideal for streaming to VLC, Kodi, smart TVs and phones. Writing without a password is not offered: Samba checks guest access against the guest user, so only world-writable folders would work. Newer Windows versions (especially Windows 11 24H2) often refuse guest access; use "Only certain accounts" there.
+  - **Only certain accounts:** the accounts you tick, optionally allowed to change files ("Access to the destination folder was denied" when creating files almost always means an open, read-only share). Sign in with the account name and its share password.
+- The **Shares** page lists all shares. "Copy address" copies the form for the device you are using; click a share to see both addresses (`\\IP\Name` for Windows, `smb://IP/Name` for everything else), edit it or stop sharing. The line at the top names the problem if shares can't be reached.
+- **Accounts for shares** have their own passwords, independent of the dashboard login. Only normal accounts from UID 1000 can be chosen.
+- **Connecting:**
+  - Windows: type the `\\` address into the Explorer address bar.
+  - macOS: Finder > Go > Connect to Server, `smb://` address.
+  - Linux: "Connect to Server" in the file manager, `smb://` address.
+  - VLC, Kodi, smart TV, phone: add a network/SMB source with the `smb://` address. Formats the browser can't play work there too.
+- **Windows reports a network error or refuses access:** check the line at the top of the Shares page, use a share with an account instead of an open one, and remove old saved credentials in the command prompt with `net use * /delete`.
+- **Any folder** on the server can be shared, wherever it is (admins only). Restrictions: the dashboard itself (project and data folders) and `/proc`, `/sys`, `/dev`, `/run` are excluded. System folders (`/etc`, `/usr`, `/boot` …) and folders that contain the home folder (including `/`) only work for certain accounts and read-only. In every share, credential folders (`.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`, `.vscode*` and others) and, if included, the dashboard code are hidden and blocked. Access runs as the owner: what the owner can't read or change can't be read or changed over the network either.
+- SMB can only share **folders** (SMB has no single-file shares). For a single file, "New share" creates a download link instead (see below). The storage location itself (which contains the project) can't be shared; choose subfolders.
 - Shared folders can't be renamed, moved or deleted in the file browser while the share exists.
 - Access is limited to private networks (`hosts_allow` in `/etc/server-management/files.json`: 10/8, 172.16/12, 192.168/16, localhost). All Samba access runs as the project owner, so new files belong to them.
 - The Windows "Network" window doesn't find the server by itself; type the address directly.
 
 ## Download links (admins only)
-For single files or whole folders (as ZIP), also for people without a dashboard login: in **Files**, click the link icon on an entry.
+For single files or whole folders (as ZIP), also for people without a dashboard login: on the **Shares** page click "New share" and pick a file, or right-click a file in **Files** and choose "Share file" (the link icon does the same; for folders the entry is called "Create download link"). Single files can be anywhere on the server, as long as the service user "dashboard" may read them; folders (as ZIP) only inside the storage locations, elsewhere use a network share. The dashboard's own project and data folders and `/proc`, `/sys`, `/dev` are always blocked.
 - Options: validity (1 hour to unlimited) and an optional password. The recipient sees a simple page with a download button; videos, music and images also get a player (streaming with seeking).
+- After creating a link you see a **QR code** to scan with a phone; for existing links click "QR code" in the list on the Shares page. The code contains the address you opened the dashboard with, so open it through the server's address, not `localhost`. It is created in your browser and not sent anywhere.
 - The address is `https://<server>/s/<random token>`. All links are listed under **Shares**, where you can copy them again and delete them at any time. Expiry and download count are shown; every access is in the audit log.
-- Expiry and storage location rules are checked on every access. If the file is deleted or moved, the link stops working. Wrong passwords are rate-limited.
+- Expiry and these location rules are checked on every access. If the file is deleted or moved, the link stops working. Wrong passwords are rate-limited.
 - Only works for devices that can reach the server (home network/VPN). For TVs or guests without the certificate installed, the SMB share works better.
 - Anyone who knows the link has access (for folders, to everything inside). Use a password and a short validity, and delete links after use.
 - Link pages follow the visitor's browser language (German for German browsers, otherwise English).
 
 ## Terminal (admins only)
 - Opens a shell in the browser. It runs as user `dashboard`, not root. Closing the window or disconnecting ends the session. If the connection drops there is "Reconnect".
-- The terminal is a window in the page (max. about 1100 px wide). **A−/A+** change the font size (remembered); the icon at the top right switches to **full screen** (leave with the button or Esc outside the terminal; Esc inside the terminal stays reserved for programs like vim).
+- The terminal is a window in the page. **A−/A+** change the font size (remembered); the icon at the top right switches to **full screen** (leave with the button or Esc outside the terminal; Esc inside the terminal stays reserved for programs like vim).
 - Admins can also read the secrets in `/var/lib/server-management/.env` there. Only give admin rights to people you trust.
 
 ## Power (operators and admins)
 - **Restart** and **Shut down**, now, in 1/5/15/30/60 minutes or at a set time. Actions require confirmation.
 - After an immediate restart the dashboard shows "Server is restarting" and reloads the page by itself once the server answers again. After a shutdown that happens once someone switches it back on.
 - Scheduled actions appear as a yellow bar at the top for all signed-in users and can be cancelled on the Power page. Signed-in shell users get the usual system message.
-- The cards show uptime, whether a restart is required (e.g. after kernel updates, with the packages involved) and how many updates were pending at the last apt run.
+- The top row shows uptime, whether a restart is required (e.g. after kernel updates, with the packages involved) and how many updates were pending at the last apt run.
 - Everything is written to the audit log.
 
 ## Virtual machines (admins only)
@@ -86,7 +96,7 @@ For single files or whole folders (as ZIP), also for people without a dashboard 
 
 ## Maintenance (admins only)
 The page has two tabs and a progress panel at the top.
-- **Updates:** at the top it shows whether the system is up to date, how many updates are pending (and how many are security updates) and when the package list was last refreshed. Two steps: **1. Refresh package list** (`apt-get update`; only fetches the list, installs nothing) and **2. Install updates** (installs all listed packages in one go, including phased updates or ones held back by `apt upgrade`; if an update would remove packages, nothing is changed and the message names the packages; after a confirmation dialog). Below, the list "What will be updated" shows each package with installed and new version, source and security marker, with a filter and display limit (10/20/50/all).
+- **Updates:** at the top it shows whether the system is up to date, how many updates are pending (and how many are security updates) and when the package list was last refreshed. Two buttons: **Refresh package list** (`apt-get update`; only fetches the list, installs nothing) and **Install** (installs all listed packages in one go, including phased updates or ones held back by `apt upgrade`; if an update would remove packages, nothing is changed and the message names the packages; after a confirmation dialog). Below, the list "What will be updated" shows each package with installed and new version, source and security marker, with a filter and display limit (10/20/50/all).
 - **Package manager:** search all packages or only installed ones (empty search = all installed), optionally by name only. Options: number of results (20/50/100/all) and sorting (relevance or name). Each result shows whether the package is installed or has an update. Clicking opens the details in the app (description, versions, sizes, website, clickable dependencies). Install, upgrade and remove first show a preview (what will be installed, upgraded or removed); to run it you must type the package name.
 - **Progress:** each action runs as a background job on the server. The panel shows the phase (download, unpack, configure), "x of y packages", the current package, percent, runtime and, if you want, the live log. The job keeps running if you leave or reload the page. Only one action runs at a time; there is deliberately no cancel (an interrupted dpkg can damage the system).
 - Installs, removals and upgrades can restart system services or have other effects on the server. After updates the page tells you if a restart is required.

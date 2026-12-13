@@ -101,7 +101,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 FEATURES=(shares drives firewall vms tunnel)
 declare -A FEAT_LABEL=(
   [shares]="Network shares (Samba)"
-  [drives]="USB drives in the file browser (NTFS/exFAT)"
+  [drives]="External drives in the file browser (NTFS/exFAT)"
   [firewall]="Firewall management (ufw; installed only, not switched on)"
   [vms]="Virtual machines (libvirt/KVM)"
   [tunnel]="VS Code Tunnel (remote access with VS Code)")
@@ -112,7 +112,7 @@ find_code() {
 feat_present() {
   case "$1" in
     shares) command -v smbd >/dev/null ;;
-    drives) command -v udisksctl >/dev/null ;;
+    drives) command -v mount.ntfs-3g >/dev/null ;;
     firewall) command -v ufw >/dev/null ;;
     vms) command -v virsh >/dev/null ;;
     tunnel) find_code >/dev/null ;;
@@ -138,8 +138,7 @@ packages_for() {
     shares) have smbd || echo samba ;;
     drives)
       have mount.ntfs-3g || echo ntfs-3g
-      have mkfs.exfat || echo exfatprogs
-      have udisksctl || echo udisks2 ;;
+      have mkfs.exfat || echo exfatprogs ;;
     firewall) have ufw || echo ufw ;;
     vms)
       if ! have virsh; then
@@ -574,18 +573,33 @@ done
 chown "$OWNER" "$PROJECT/caddy-root.crt" 2>/dev/null || true
 
 step "Done"
+web_port_open() {  # does a ufw rule let the home network reach port 443?
+  ufw status verbose | LC_ALL=C awk -v lan="$LAN" '
+    /^Default: allow \(incoming\)/ { ok=1 }
+    $2 ~ /^(ALLOW|LIMIT)$/ {
+      from = ($3 == "IN") ? $4 : $3
+      if ($1 == "Anywhere") { if (from == "Anywhere" || from == lan) ok=1; next }
+      if ($1 ~ /\/udp$/) next
+      sub(/\/tcp$/, "", $1); n = split($1, ports, ",")
+      for (k = 1; k <= n; k++) { split(ports[k], r, ":"); if (ports[k] == 443 || (r[2] != "" && r[1]+0 <= 443 && r[2]+0 >= 443)) ok=1 }
+    }
+    END { exit !ok }'
+}
 summary() {
-  echo "Dashboard on your home network/VPN: https://$IP"
-  echo "Tip: reserve $IP for this machine in your router. If it changes, run sudo ./install.sh again."
+  if [ "$FIRST_INSTALL" = 0 ]; then
+    echo "Server Management is up to date: https://$IP"
+  else
+    echo "Server Management is installed: https://$IP"
+  fi
   pw=""
   [ "$FIRST_INSTALL" = 0 ] || [ -n "$ADMIN_PW" ] || pw="$(journalctl -u server-management --no-pager 2>/dev/null | grep -E 'FIRST START|ERSTER START' | tail -1 | sed -E 's/.*(admin login|Admin-Login): //' || true)"
   if [ -n "$pw" ]; then echo "First login: $pw"; elif [ -n "$ADMIN_PW" ]; then echo "First login: admin, with the password you chose"; fi
-  echo "CA certificate: http://$IP/ca.crt  (or $PROJECT/caddy-root.crt, see README)"
-  if command -v openssl >/dev/null && [ -f "$PROJECT/caddy-root.crt" ]; then
-    echo "Fingerprint (SHA-256): $(openssl x509 -in "$PROJECT/caddy-root.crt" -noout -fingerprint -sha256 | cut -d= -f2)"
+  if [ "$FIRST_INSTALL" = 1 ]; then
+    echo "Your browser will show a certificate warning. That is expected; the README explains how to remove it."
+    echo "Reserve $IP for this machine in your router. If the address changes, run sudo ./install.sh again."
   fi
-  if command -v ufw >/dev/null && ufw status | grep -q 'Status: active'; then
-    echo "Note: ufw is active. Port 445 (network shares) was opened for private networks. Ports 80/443 (dashboard) must be open for your LAN, e.g.:"
+  if command -v ufw >/dev/null && ufw status | grep -q 'Status: active' && ! web_port_open; then
+    echo "The firewall seems to block the dashboard for other devices. To open it for your home network:"
     echo "  sudo ufw allow from $LAN to any port 80,443 proto tcp"
   fi
 }

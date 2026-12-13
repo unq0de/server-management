@@ -230,7 +230,7 @@ STUBS = {
     "systemctl": 'case "$*" in *is-active*) exit 0 ;; esac',
     "journalctl": "echo 'FIRST START - admin login: admin / generated-pw  (shown only this once)'",
     "ufw": "echo 'Status: inactive'", "openssl": "echo 'sha256 Fingerprint=AA:BB'",
-    **{c: "" for c in ("apt-get", "apt-cache", "useradd", "usermod", "chown", "visudo", "smbd", "mount.ntfs-3g", "mkfs.exfat", "udisksctl", "sleep")},
+    **{c: "" for c in ("apt-get", "apt-cache", "useradd", "usermod", "chown", "visudo", "smbd", "mount.ntfs-3g", "mkfs.exfat", "sleep")},
 }
 
 
@@ -312,7 +312,26 @@ def test_engine_first_install_with_own_password(box):
             assert PW.encode() not in f.read_bytes(), f
     assert "Root helpers" in p.stdout and (box.root / "usr/local/sbin/sm-fw").exists()
     p, ev = box.engine()
-    assert p.returncode == 0 and "login" not in (box.run_dir / "result").read_text()
+    assert p.returncode == 0 and (box.run_dir / "result").read_text() == "Server Management is up to date: https://192.168.1.10\n"
+
+
+@pytest.mark.parametrize("rule, hint", [
+    ("22/tcp                     ALLOW IN    Anywhere", True),
+    ("443/udp                    ALLOW IN    Anywhere", True),
+    ("443/tcp                    DENY IN     Anywhere", True),
+    ("Anywhere                   ALLOW IN    203.0.113.7", True),
+    ("80,443/tcp                 ALLOW IN    192.168.1.0/24", False),
+    ("443                        LIMIT IN    Anywhere", False),
+    ("400:500/tcp                ALLOW IN    Anywhere", False),
+    ("Anywhere                   ALLOW IN    192.168.1.0/24", False),
+    ("Default: allow (incoming), allow (outgoing)", False),
+])
+def test_firewall_hint_only_if_the_dashboard_is_blocked(box, rule, hint):
+    src = (ROOT / "install.sh").read_text()
+    body = src[src.index("web_port_open() {"):src.index('if [ "$MODE" = engine ]; then  # shown by')]
+    (box.root / "bin/ufw").write_text(f"#!/bin/bash\necho 'Status: active'; echo 'Default: deny (incoming), allow (outgoing)'; echo '{rule}'\n")
+    p = subprocess.run(["bash", "-c", "set -euo pipefail\nIP=192.168.1.10 LAN=192.168.1.0/24 FIRST_INSTALL=0 ADMIN_PW=\n" + body + "summary"], env=box.env, capture_output=True, text=True)
+    assert p.returncode == 0 and ("sudo ufw allow" in p.stdout) is hint, p.stdout + p.stderr
 
 
 def test_engine_generated_password_not_in_the_log(box):

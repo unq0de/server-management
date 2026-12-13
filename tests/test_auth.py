@@ -268,3 +268,16 @@ def test_default_language_is_english(app_client):
 def test_no_docs_endpoints(anon):
     for p in ("/docs", "/redoc", "/openapi.json"):
         assert anon.get(p).status_code == 404
+
+
+def test_server_name(admin, operator, anon):
+    import socket
+    assert admin.get("/api/auth/me").json()["server_name"] == "" and admin.get("/api/auth/me").json()["hostname"] == socket.gethostname()
+    r = admin.put("/api/server-name", json={"name": "  Büro <b>1</b> "})
+    assert r.status_code == 200 and r.json()["server_name"] == "Büro <b>1</b>"
+    assert operator.get("/api/auth/me").json()["server_name"] == "Büro <b>1</b>"
+    assert operator.put("/api/server-name", json={"name": "x"}).status_code == 403
+    assert anon.put("/api/server-name", json={"name": "x"}).status_code == 401
+    for bad in ("x" * 41, "a\nb"):
+        assert admin.put("/api/server-name", json={"name": bad}).status_code == 422
+    assert admin.put("/api/server-name", json={"name": " "}).json()["server_name"] == ""

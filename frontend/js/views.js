@@ -4,7 +4,7 @@ window.viewsMixin = () => {
   let rfb; // noVNC-Verbindung der VM-Konsole (ebenfalls nicht reaktiv)
   const PAST = { start: '{n} gestartet', stop: '{n} gestoppt', restart: '{n} neu gestartet' };
   const STALE = () => T('Der Server läuft noch mit einer älteren Version dieser Funktion. Bitte im Projektordner „sudo ./install.sh“ ausführen (startet den Dienst neu).');
-  const ACT = { login: 'Anmeldung', shell: 'Web-Shell', service_start: 'Service starten', service_stop: 'Service stoppen', service_restart: 'Service neu starten', user_create: 'Benutzer angelegt', user_role: 'Rolle geändert', user_password: 'Passwort zurückgesetzt', user_delete: 'Benutzer gelöscht', service_enable: 'Autostart eingeschaltet', service_disable: 'Autostart ausgeschaltet', power_reboot: 'Neustart ausgelöst', power_poweroff: 'Herunterfahren ausgelöst', power_cancel: 'Geplante Aktion abgebrochen', vm_start: 'VM starten', vm_shutdown: 'VM herunterfahren', vm_reboot: 'VM neu starten', vm_destroy: 'VM hart ausschalten', 'vm_autostart-on': 'VM-Autostart einschalten', 'vm_autostart-off': 'VM-Autostart ausschalten', code_tunnel_start: 'Code-Tunnel starten', code_tunnel_stop: 'Code-Tunnel stoppen', code_tunnel_restart: 'Code-Tunnel neu starten', apt_update: 'APT-Paketlisten aktualisieren', apt_upgrade: 'Pakete aktualisieren', apt_install: 'Paket installieren', apt_remove: 'Paket entfernen', file_upload: 'Datei hochgeladen', file_download: 'Datei heruntergeladen', file_mkdir: 'Ordner angelegt', file_rename: 'Umbenannt', file_delete: 'Gelöscht', file_move: 'Verschoben', file_copy: 'Kopiert', share_set: 'Freigabe gespeichert', share_remove: 'Freigabe beendet', share_user_set: 'Freigabe-Passwort gesetzt', share_user_del: 'Freigabe-Benutzer entfernt', share_firewall: 'Firewall für Freigaben geöffnet', file_zip: 'ZIP heruntergeladen', link_create: 'Download-Link erstellt', link_delete: 'Download-Link gelöscht', link_download: 'Über Link heruntergeladen', drive_mount: 'USB-Laufwerk eingebunden', drive_eject: 'USB-Laufwerk ausgeworfen', file_create: 'Datei angelegt', file_edit: 'Datei bearbeitet', file_compress: 'Als ZIP komprimiert', file_extract: 'Archiv entpackt', fw_rule_add: 'Firewall-Regel angelegt', fw_rule_delete: 'Firewall-Regel gelöscht', fw_enable: 'Firewall eingeschaltet', fw_disable: 'Firewall ausgeschaltet', fw_default: 'Firewall-Standardregel geändert', fw_logging: 'Firewall-Protokollierung geändert', fw_access: 'Firewall: Zugriff geändert' };
+  const ACT = { login: 'Anmeldung', server_name: 'Servername geändert', shell: 'Web-Shell', service_start: 'Service starten', service_stop: 'Service stoppen', service_restart: 'Service neu starten', user_create: 'Benutzer angelegt', user_role: 'Rolle geändert', user_password: 'Passwort zurückgesetzt', user_delete: 'Benutzer gelöscht', service_enable: 'Autostart eingeschaltet', service_disable: 'Autostart ausgeschaltet', power_reboot: 'Neustart ausgelöst', power_poweroff: 'Herunterfahren ausgelöst', power_cancel: 'Geplante Aktion abgebrochen', vm_start: 'VM starten', vm_shutdown: 'VM herunterfahren', vm_reboot: 'VM neu starten', vm_destroy: 'VM hart ausschalten', 'vm_autostart-on': 'VM-Autostart einschalten', 'vm_autostart-off': 'VM-Autostart ausschalten', code_tunnel_start: 'Code-Tunnel starten', code_tunnel_stop: 'Code-Tunnel stoppen', code_tunnel_restart: 'Code-Tunnel neu starten', apt_update: 'APT-Paketlisten aktualisieren', apt_upgrade: 'Pakete aktualisieren', apt_install: 'Paket installieren', apt_remove: 'Paket entfernen', file_upload: 'Datei hochgeladen', file_download: 'Datei heruntergeladen', file_mkdir: 'Ordner angelegt', file_rename: 'Umbenannt', file_delete: 'Gelöscht', file_move: 'Verschoben', file_copy: 'Kopiert', share_set: 'Freigabe gespeichert', share_remove: 'Freigabe beendet', share_user_set: 'Freigabe-Passwort gesetzt', share_user_del: 'Freigabe-Benutzer entfernt', share_firewall: 'Firewall für Freigaben geöffnet', file_zip: 'ZIP heruntergeladen', link_create: 'Download-Link erstellt', link_delete: 'Download-Link gelöscht', link_download: 'Über Link heruntergeladen', drive_mount: 'Externes Laufwerk eingebunden', drive_eject: 'Externes Laufwerk ausgeworfen', file_create: 'Datei angelegt', file_edit: 'Datei bearbeitet', file_compress: 'Als ZIP komprimiert', file_extract: 'Archiv entpackt', fw_rule_add: 'Firewall-Regel angelegt', fw_rule_delete: 'Firewall-Regel gelöscht', fw_enable: 'Firewall eingeschaltet', fw_disable: 'Firewall ausgeschaltet', fw_default: 'Firewall-Standardregel geändert', fw_logging: 'Firewall-Protokollierung geändert', fw_access: 'Firewall: Zugriff geändert' };
   return {
     svcs: null, busy: {}, users: null, audit: null, dlg: { kind: null }, f: {}, termState: 'idle', _poll: null,
     canOp() { return ['operator', 'admin'].includes(this.user?.role) },
@@ -30,7 +30,7 @@ window.viewsMixin = () => {
       if (this.pop === 'ctx') this.pop = null;
       if (v === 'files') {
         this.loadDrives(); this._poll = setInterval(() => this.loadDrives(), 5000);
-        if (!this._ctxL) { this._ctxL = () => { if (this.pop === 'ctx') this.pop = null }; ['resize', 'blur'].forEach(n => addEventListener(n, this._ctxL)); addEventListener('scroll', this._ctxL, true) }
+        if (!this._ctxL) { this._ctxL = () => { if (this.pop === 'ctx' || this.sideMenu()) this.pop = null }; ['resize', 'blur'].forEach(n => addEventListener(n, this._ctxL)); addEventListener('scroll', this._ctxL, true) }
       }
       if (v === 'shares') this.loadShares();
       if (v === 'firewall') this.loadFw();
@@ -119,10 +119,20 @@ window.viewsMixin = () => {
     ask(title, text, ok, fn, need = '', danger = false) { this.dlg = { kind: 'confirm', title, text, ok, fn, need, typed: '', danger }; this.focusDlg() },
     focusDlg() { // Fokus in den Dialog setzen; bei gefährlichen Aktionen auf "Abbrechen", damit ein versehentliches Enter nichts auslöst
       setTimeout(() => { // erst nach dem Einblenden (x-show/x-transition), sonst ist der Dialog noch nicht fokussierbar
-        const els = [...document.querySelectorAll('.modal input, .modal select, .modal button')].filter(e => e.offsetParent !== null);
+        const els = [...document.querySelectorAll('.modal input, .modal select, .modal button:not(.modal-x)')].filter(e => e.offsetParent !== null);
         const pick = els.find(e => e.tagName === 'INPUT') || (this.dlg.danger ? els.find(e => 'cancel' in e.dataset) : els.find(e => e.classList.contains('primary')));
         (pick || els[0])?.focus();
       }, 40);
+    },
+    dlgFocus(kind, old) { // Fokus merken und nach dem Schließen zurückgeben; Titel als Name des Dialogs
+      if (kind && !old) this._dlgBtn = document.activeElement;
+      if (kind) return setTimeout(() => { const m = document.querySelector('.modal'), h = [...m.querySelectorAll('h2')].find(x => x.offsetParent); if (h) m.setAttribute('aria-label', h.textContent.trim()) }, 40);
+      const b = this._dlgBtn; this._dlgBtn = null; if (b?.isConnected && b.offsetParent) b.focus({ preventScroll: true });
+    },
+    dlgTab(ev) {
+      const m = ev.currentTarget, els = [...m.querySelectorAll('a[href], button, input, select, textarea, summary, video, audio')].filter(e => !e.disabled && e.offsetParent);
+      const first = els[0], last = els[els.length - 1], a = document.activeElement;
+      if (ev.shiftKey && a === first) { ev.preventDefault(); last.focus() } else if (!ev.shiftKey && a === last) { ev.preventDefault(); first.focus() }
     },
     confirmOk() { if (this.dlg.need && this.dlg.typed.trim().toLowerCase() !== this.dlg.need.toLowerCase()) return; const fn = this.dlg.fn; this.dlg = { kind: null }; fn() },
     sf: { q: '', mode: 'active' }, ON: ['active', 'activating', 'reloading'],
@@ -272,7 +282,7 @@ window.viewsMixin = () => {
       if (this.vmd.name === vm.name) { this.vmd.name = null; return }
       Object.assign(this.vmd, { name: vm.name, info: null, busy: '', snap: '', media: {} });
       await this.vmLoadInfo();
-      this.$nextTick(() => document.querySelector('.vmp-item.open')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
+      this.$nextTick(() => document.querySelector('.item.open')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
     },
     async vmLoadInfo(keepForm = false) {
       const name = this.vmd.name; if (!name) return;
@@ -515,7 +525,7 @@ window.viewsMixin = () => {
       const p = [];
       if (u.count && u.security) p.push(T('{n} davon Sicherheitsupdates', { n: u.security }));
       p.push(u.lists_updated ? T('Paketliste zuletzt aktualisiert {t}', { t: this.ago(u.lists_updated) }) : T('Paketliste wurde noch nie aktualisiert'));
-      return p.join(' · ') + (this.upStale() ? T(' – bitte zuerst Schritt 1 ausführen') : '');
+      return p.join(' · ') + (this.upStale() ? T(' · bitte zuerst die Paketliste aktualisieren') : '');
     },
     askUpgrade() {
       const u = this.updates; if (!u?.count) return;
@@ -682,7 +692,7 @@ window.viewsMixin = () => {
 
     fsNew: () => ({ path: '', data: null, err: '', sel: {}, q: '', hidden: false, sort: 'name', dir: 1, clip: null, drag: false, sheet: false, editSide: false, scope: 'here', found: null }),
     fs: { path: '', data: null, err: '', sel: {}, q: '', hidden: false, sort: 'name', dir: 1, clip: null, up: [], drag: false, sheet: false, editSide: false, scope: 'here', found: null },
-    fReset() { this.txReset(); this.fs = this.fsNew(); this.shr = { list: null, status: null, addr: null, err: '', host: '', links: null } },
+    fReset() { this.txReset(); this.fs = this.fsNew(); this.shr = this.shrNew() },
     async fLoad(path, silent = false) {
       if (!this.fs) this.fs = this.fsNew();
       const f = this.fs, seq = ++fSeq;
@@ -699,7 +709,7 @@ window.viewsMixin = () => {
       if (d.multi) out.push({ label: T('Speicherorte'), path: '~' });
       if (!d.root) return out;
       const st = (d.storage || []).find(x => x.path === d.root), mounted = (this.drv.list || []).filter(x => x.managed);
-      out.push({ label: d.root === '/media/usb' ? T('USB-Laufwerke') : st ? st.name : d.root.split('/').filter(Boolean).pop() || '/', path: d.root });
+      out.push({ label: d.root === '/media/usb' ? T('Externe Laufwerke') : st ? st.name : d.root.split('/').filter(Boolean).pop() || '/', path: d.root });
       let acc = d.root === '/' ? '' : d.root; d.path.slice(acc.length).split('/').filter(Boolean).forEach(x => {
         acc += '/' + x; const dr = mounted.find(m => m.mountpoint === acc); out.push({ label: dr ? this.driveName(dr) : x, path: acc });
       });
@@ -859,6 +869,7 @@ window.viewsMixin = () => {
     dlgClose() {
       if (this.edDirty()) { this.ed.askClose = true; return }
       if (this._vmNewF && (this.dlg.kind === 'vmfind' || this.dlg.kind === 'vmdl')) return this.vmBack();
+      if (this.dlg.kind === 'smbuser') return this.smbBack();
       this.dlg = { kind: null };
     },
     fpk: { op: 'copy', paths: [], src: '', path: '', dirs: [], busy: false, err: '' },
@@ -959,9 +970,19 @@ window.viewsMixin = () => {
     sideClick(kind, i, path) { if (this.fs.editSide) this.sideRename(kind, i); else this.locGo(path) },
     fIsFiles: ev => [...(ev.dataTransfer?.types || [])].includes('Files'),
     pop: null,
+    popReturn() { const b = this._popBtn, a = document.activeElement; this._popBtn = null; if (b?.isConnected && b.offsetParent && (!a || a === document.body || a.closest('.pop'))) b.focus({ preventScroll: true }) },
+    popShown(fn) { this.$nextTick(() => setTimeout(fn)) },  // x-show reveals elements in a timeout of its own
     popToggle(id) {
+      if (this.pop !== id) this._popBtn = document.activeElement?.closest('button');
       this.pop = this.pop === id ? null : id; if (!this.pop) return;
-      this.$nextTick(() => { const m = [...document.querySelectorAll('.pop')].find(e => e.offsetParent); m?.querySelector('button:not(:disabled)')?.focus() });
+      this.popShown(() => { const m = [...document.querySelectorAll('.pop')].find(e => e.offsetWidth); [...(m?.querySelectorAll('button:not(:disabled)') || [])].find(b => b.offsetWidth)?.focus({ preventScroll: this.sideMenu() }) });
+    },
+    sideMenu() { return /^(pin|stor|drv)\d/.test(this.pop || '') },
+    sidePlace() {  // position: fixed, otherwise the scrolling Locations panel cuts the menu off
+      const m = [...document.querySelectorAll('.fx-side .pop')].find(e => e.offsetWidth); if (!m) return;
+      const r = m.parentElement.getBoundingClientRect(), h = m.offsetHeight;
+      m.style.left = Math.max(8, r.right - m.offsetWidth) + 'px';
+      m.style.top = (r.bottom + h + 10 > innerHeight ? Math.max(8, r.top - h - 2) : r.bottom + 2) + 'px';
     },
     ctx: { x: 0, y: 0, list: [], bg: false },
     ctxOpen(ev, e) {
@@ -985,6 +1006,7 @@ window.viewsMixin = () => {
         m.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
       });
     },
+    fMenu(ev, e) { const b = ev.currentTarget, r = b.getBoundingClientRect(); this.ctxOpen({ target: b, clientX: r.right - 224, clientY: r.bottom + 4, preventDefault() { } }, e) },
     ctxDo(fn) { this.pop = null; fn() },
     async fCopyPath(e) {
       let ok = false;
@@ -1091,10 +1113,15 @@ window.viewsMixin = () => {
       this.drv.loading = false;
     },
     drivePct: d => d.total ? Math.round((d.total - d.free) / d.total * 100) : 0,
+    driveInfo(d) {
+      if (d.ejected) return T('Ausgeworfen');
+      if (d.readonly) return T('Nur lesen');
+      return d.managed && d.total ? T('{f} frei', { f: this.bytes(d.free) }) : this.bytes(d.size);
+    },
     driveSub(d) {
       const m = d.model ? ' · ' + d.model : '';
       if (d.managed && d.total) return T('{f} frei von {t}', { f: this.bytes(d.free), t: this.bytes(d.total) }) + m;
-      if (d.ejected) return T('Ausgeworfen und abgeschaltet. „Einbinden“ schaltet es wieder ein.') + m;
+      if (d.ejected) return T('Ausgeworfen, kann abgezogen werden. „Einbinden“ verbindet es wieder.') + m;
       if (d.mountpoint) return T('Vom System eingebunden: {p}', { p: d.mountpoint });
       if (!d.supported) return T('Dateisystem „{f}“ wird nicht unterstützt', { f: d.fstype });
       return T('{s} · nicht eingebunden', { s: this.bytes(d.size) }) + m;
@@ -1120,16 +1147,28 @@ window.viewsMixin = () => {
       if (mp && (this.fs.path === mp || this.fs.path.startsWith(mp + '/'))) this.fGo(mp.slice(0, mp.lastIndexOf('/')) || '~');
       else this.fLoad(this.fs.path, true);
     },
-    shr: { list: null, status: null, addr: null, err: '', host: '', links: null, tab: 'shares', os: localStorage.getItem('shrOs') === 'smb' ? 'smb' : 'win', details: false },
+    shrNew: () => ({ list: null, status: null, addr: null, err: '', links: null, sel: null }),
+    shr: { list: null, status: null, addr: null, err: '', links: null, sel: null },
     async loadShares() {
       this.loadLinks();
       const [a, b] = await Promise.all([this.api('/api/shares', 'GET', undefined, true), this.api('/api/shares/status', 'GET', undefined, true)]);
-      if (a.ok) { this.shr.list = a.data.shares; this.shr.addr = a.data.addresses; if (!this.shr.host) this.shr.host = location.hostname || a.data.addresses.ips[0] || a.data.addresses.hostname }
+      if (a.ok) { this.shr.list = a.data.shares; this.shr.addr = a.data.addresses; }
       if (b.ok) { this.shr.status = b.data; this.shr.err = '' } else if (b.err !== '') this.shr.err = b.err;
     },
     async openFirewall() { const r = await this.api('/api/shares/firewall', 'POST'); if (r.ok) { this.toast(r.data.message); this.loadShares() } else if (r.err !== '') this.toast(r.err, 'err') },
     async loadLinks() { const r = await this.api('/api/links', 'GET', undefined, true); if (r.ok) this.shr.links = r.data },
     linkUrl: l => `${location.origin}/s/${l.token}`,
+    linkInfo(l) { return (l.expires ? T('Gültig bis {d}.', { d: this.fDate(l.expires) }) : T('Unbegrenzt gültig.')) + (l.protected ? T(' Mit Passwort geschützt.') : '') },
+    linkShow(l) { this.f = { url: this.linkUrl(l), title: l.name, info: this.linkInfo(l) }; this.dlg = { kind: 'link' }; this.focusDlg() },
+    qrLocal: () => /^(localhost|127\.|\[::1\])/.test(location.hostname),
+    qrPath(url) {
+      if (!url || typeof qrcode === 'undefined') return null;
+      if (this._qr?.url === url) return this._qr;
+      const q = qrcode(0, 'M'); q.addData(url); q.make();
+      const n = q.getModuleCount(), edge = 4; let d = '';
+      for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (q.isDark(y, x)) d += `M${x + edge} ${y + edge}h1v1h-1z`;
+      return this._qr = { url, d, box: `0 0 ${n + 2 * edge} ${n + 2 * edge}` };
+    },
     openLink(e) { this.f = { path: e.path, dir: e.dir, hours: 24, password: '', url: '', info: '', busy: false }; this.dlg = { kind: 'link' }; this.focusDlg() },
     async saveLink() {
       const f = this.f; f.busy = true;
@@ -1137,7 +1176,7 @@ window.viewsMixin = () => {
       f.busy = false;
       if (!r.ok) { if (r.err !== '') this.toast(r.err, 'err'); return }
       f.url = this.linkUrl(r.data);
-      f.info = (r.data.expires ? T('Gültig bis {d}.', { d: this.fDate(r.data.expires) }) : T('Unbegrenzt gültig.')) + (r.data.protected ? T(' Mit Passwort geschützt.') : '') + T(' Alle Links stehen unter „Freigaben“.');
+      f.info = this.linkInfo(r.data) + T(' Alle Links stehen unter „Freigaben“.');
       if (this.view === 'files') this.fLoad(this.fs.path, true); this.loadLinks();
     },
     delLink(l) {
@@ -1146,36 +1185,87 @@ window.viewsMixin = () => {
         if (r.ok) { this.toast(T('Link gelöscht')); this.loadLinks() } else if (r.err !== '') this.toast(r.err, 'err');
       }, '', true);
     },
-    hosts() { return [...new Set([location.hostname, ...(this.shr.addr?.ips || []), this.shr.addr?.hostname].filter(Boolean))] },
-    addrWin(n) { return `\\\\${this.shr.host}\\${n}` },
-    addrSmb(n) { return `smb://${this.shr.host}/${n}` },
-    shrAddr(n) { return this.shr.os === 'win' ? this.addrWin(n) : this.addrSmb(n) },
-    setShrOs(o) { this.shr.os = o; localStorage.setItem('shrOs', o) },
+    shrHost() { const h = location.hostname, a = this.shr.addr; return h && !/^(localhost|127\.|\[::1\])/.test(h) ? h : a?.ips[0] || a?.hostname || h },
+    shrAddrs(n) { return [{ k: 'Windows', v: `\\\\${this.shrHost()}\\${n}` }, { k: T('Mac, Linux, TV, Handy'), v: `smb://${this.shrHost()}/${n}` }] },
+    shrAddr(n) { return this.shrAddrs(n)[/Windows/.test(navigator.userAgent) ? 0 : 1].v },
+    shrWho: s => s.access === 'guest' ? T('Jeder, nur lesen') : T(s.writable ? '{n}, lesen und schreiben' : '{n}, nur lesen', { n: s.users.join(', ') }),
     shrHealth() {
-      const st = this.shr.status; if (!st) return { cls: '', text: '' };
-      if (!st.installed) return { cls: 'err', text: T('Samba nicht installiert') };
-      if (!st.active) return { cls: 'warn', text: T('Samba gestoppt') };
-      if (!st.port445) return { cls: 'err', text: T('Samba läuft, Port 445 nicht erreichbar') };
-      if (st.ufw && st.ufw.active && !st.ufw.allows) return { cls: 'warn', text: T('Samba läuft, Firewall sperrt') };
-      return { cls: 'ok', text: T('Samba läuft') };
+      const st = this.shr.status, l = this.shr.list || []; if (!st) return {};
+      if (!st.installed) return { dot: 'err', text: T('Samba fehlt'), note: T('Im Projektordner „sudo ./install.sh“ ausführen.') };
+      if (!st.active) return l.length ? { dot: 'err', text: T('Samba läuft nicht'), note: T('Mit „sudo systemctl status smbd“ prüfen oder „sudo ./install.sh“ erneut ausführen.') }
+        : { dot: '', text: T('Freigaben sind aus'), note: T('Startet mit der ersten Freigabe.') };
+      if (!st.port445) return { dot: 'err', text: T('Samba antwortet nicht auf Port 445'), note: T('Mit „sudo systemctl restart smbd“ neu starten.') };
+      if (st.ufw?.active && !st.ufw.allows) return { dot: 'mid', text: T('Die Firewall blockiert Freigaben'), fix: true };
+      if (st.map_to_guest.toLowerCase() !== 'bad user' && l.some(s => s.access === 'guest')) return { dot: 'mid', text: T('Freigaben ohne Passwort funktionieren nicht'), note: T('In der smb.conf fehlt „map to guest = Bad User“.') };
+      return { dot: 'on', text: T('Freigaben sind an'), note: T('Nur aus dem Heimnetz erreichbar') };
     },
     async copy(t) { try { await navigator.clipboard.writeText(t); this.toast(T('Adresse kopiert')) } catch { this.toast(T('Kopieren nicht möglich, bitte von Hand markieren'), 'err') } },
     shareName: n => n.replace(/[^A-Za-z0-9_.-]+/g, '_').replace(/^[^A-Za-z0-9]+/, '').slice(0, 32) || 'Freigabe',
+    shareForm(o) { return { existing: '', name: '', path: '', access: 'users', writable: false, users: [], comment: '', done: false, busy: false, named: false, pick: false, dirs: [], dirsOf: null, hint: '', open: false, act: -1, hours: 24, password: '', url: '', info: '', ...o } },
+    shareDlg(o) {
+      const us = this.shr.status?.users || [];
+      this.f = this.shareForm({ access: us.length ? 'users' : 'guest', users: us.length === 1 ? [...us] : [], ...o });
+      this.dlg = { kind: 'share' }; this.focusDlg();
+    },
     async openShare(e) {
       await this.loadShares();
       const ex = (this.shr.list || []).find(s => s.name === e.share);
       if (ex) return this.editShare(ex);
-      this.f = { existing: '', name: this.shareName(e.name), path: e.path, access: (this.shr.status?.users || []).length ? 'users' : 'guest', writable: false, users: [], comment: '', done: false, busy: false };
-      this.dlg = { kind: 'share' }; this.focusDlg();
+      this.shareDlg({ name: this.shareName(e.name), path: e.path });
     },
-    editShare(s) { this.f = { existing: s.name, name: s.name, path: s.path, access: s.access, writable: s.writable, users: [...s.users], comment: s.comment || '', done: false, busy: false }; this.dlg = { kind: 'share' }; this.focusDlg() },
+    newShare() { this.shareDlg({ pick: true }); this._shrDir = null; this.shareDirs('') },
+    editShare(s) { this.shareDlg({ existing: s.name, name: s.name, path: s.path, access: s.access, writable: s.writable, users: [...s.users], comment: s.comment || '' }) },
+    shareAccess() { const f = this.f, us = this.shr.status?.users || []; f.writable = false; if (f.access === 'users' && !f.users.length && us.length === 1) f.users = [...us] },
+    shareDir: v => v.slice(0, v.lastIndexOf('/') + 1),
+    sharePath(v) {
+      const f = this.f; f.path = v; f.open = true; f.act = -1;
+      const base = v.replace(/\/+$/, '').split('/').pop();
+      if (!f.named) f.name = base ? this.shareName(base) : '';
+      if (!this.shareFile()) f.password = '';
+      clearTimeout(this._shrT); this._shrT = setTimeout(() => this.shareDirs(this.shareDir(v)), 200);
+    },
+    shareFile() { const f = this.f; return f.pick && f.dirsOf && f.dirs.find(d => !d.dir && f.dirsOf + d.name === f.path) || null },
+    shareOpts() {
+      const f = this.f; if (!f.pick || f.dirsOf !== this.shareDir(f.path)) return [];
+      const q = f.path.slice(f.dirsOf.length).toLowerCase(), at = d => d.name.toLowerCase().indexOf(q);
+      return f.dirs.filter(d => at(d) >= 0).sort((a, b) => b.dir - a.dir || (at(a) > 0) - (at(b) > 0)).slice(0, 100);
+    },
+    sharePick(d, into) {
+      if (!d.dir) { into = false; this.f.dirsOf = this._shrDir = this.shareDir(d.path) }
+      this.sharePath(d.path.replace(/\/$/, '') + (into ? '/' : '')); this.f.open = !!into;
+      this.$nextTick(() => { const i = document.querySelector('#shr-path'); i?.focus(); i?.setSelectionRange(i.value.length, i.value.length); if (i) i.scrollLeft = i.scrollWidth });
+    },
+    shareKey(ev) {
+      const f = this.f, l = this.shareOpts(), shown = f.open && l.length, end = ev.target.selectionStart === f.path.length;
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        ev.preventDefault(); if (!l.length) return;
+        f.act = !shown ? 0 : ev.key === 'ArrowDown' ? (f.act + 1) % l.length : (f.act <= 0 ? l.length : f.act) - 1; f.open = true;
+        this.$nextTick(() => document.getElementById('shr-dir-' + f.act)?.scrollIntoView({ block: 'nearest' }));
+      } else if (shown && ev.key === 'Escape') { ev.stopPropagation(); f.open = false }
+      else if (shown && l[f.act] && (ev.key === 'Enter' || ev.key === 'ArrowRight' && end && l[f.act].dir)) { ev.preventDefault(); this.sharePick(l[f.act], ev.key === 'ArrowRight') }
+    },
+    shareDirs(dir) { if (this._shrDir !== dir) { this._shrDir = dir; this._shrP = this.shareList(dir) } return this._shrP },
+    async shareList(dir) {
+      const f = this.f, r = await this.api('/api/files/list?path=' + encodeURIComponent(dir), 'GET', undefined, true);
+      if (this._shrDir !== dir) return;
+      f.dirs = r.ok ? r.data.entries.filter(e => !e.share).map(e => ({ name: e.name, path: e.path, dir: e.dir, size: e.size, kind: e.kind })).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })) : [];
+      f.dirsOf = dir; f.act = -1;
+      if (!dir) f.hint = r.data?.path || f.dirs[0]?.path || '';
+    },
     async saveShare() {
-      const f = this.f, users = f.access === 'users';
-      if (users && !f.users.length) return this.toast(T('Bitte mindestens einen Freigabe-Benutzer wählen'), 'err');
+      const f = this.f, users = f.access === 'users'; if (f.busy) return;
+      if (f.pick) {
+        clearTimeout(this._shrT); f.busy = true; await this.shareDirs(this.shareDir(f.path)); f.busy = false;
+        if (this.shareFile()) { await this.saveLink(); if (f.url && this.f === f) this.dlg = { kind: 'link' }; return }
+      }
+      if (users && !f.users.length) return this.toast(T('Bitte mindestens ein Konto wählen'), 'err');
+      if (!f.existing && (this.shr.list || []).some(s => s.name.toLowerCase() === f.name.toLowerCase())) return this.toast(T('Eine Freigabe mit dem Namen „{n}“ gibt es schon', { n: f.name }), 'err');
       f.busy = true;
       const r = await this.api('/api/shares', 'POST', { name: f.name, path: f.path, access: f.access, writable: users && !!f.writable, users: users ? f.users : [], comment: f.comment });
       f.busy = false;
-      if (r.ok) { f.done = true; this.loadShares(); if (this.view === 'files') this.fLoad(this.fs.path, true) } else if (r.err !== '') this.toast(r.err, 'err');
+      if (!r.ok) { if (r.err !== '') this.toast(r.err, 'err'); return }
+      if (f.existing) { this.dlg = { kind: null }; this.toast(T('Gespeichert')) } else f.done = true;
+      this.loadShares(); if (this.view === 'files') this.fLoad(this.fs.path, true);
     },
     removeShare(name) {
       this.ask(T('Freigabe „{n}“ beenden?', { n: name }), T('Der Ordner und seine Dateien bleiben erhalten, sind aber nicht mehr im Netzwerk erreichbar. Laufende Verbindungen können kurz weiterbestehen.'), T('Beenden'), async () => {
@@ -1183,13 +1273,22 @@ window.viewsMixin = () => {
         if (r.ok) { this.toast(T('Freigabe „{n}“ beendet', { n: name })); this.loadShares(); if (this.view === 'files') this.fLoad(this.fs.path, true) } else if (r.err !== '') this.toast(r.err, 'err');
       }, '', true);
     },
-    openSmbUser(u) { this.f = { username: u || (this.shr.status?.eligible || [])[0] || '', password: '', fixed: !!u }; this.dlg = { kind: 'smbuser' }; this.focusDlg() },
+    smbFree() { const st = this.shr.status; return (st?.eligible || []).filter(u => !st.users.includes(u)) },
+    smbUses(u) { const l = (this.shr.list || []).filter(s => s.access === 'users' && s.users.includes(u)).map(s => s.name); return l.length ? T('für {n}', { n: l.join(', ') }) : T('nicht verwendet') },
+    openSmbUser(u, back) { this._shrF = back || null; this.f = { username: u || this.smbFree()[0] || '', password: '', fixed: !!u }; this.dlg = { kind: 'smbuser' }; this.focusDlg() },
+    smbBack(added) {
+      const f = this._shrF; this._shrF = null;
+      if (!f) { this.dlg = { kind: null }; return }
+      if (added) f.users = [...new Set([...f.users, added])];
+      this.f = f; this.dlg = { kind: 'share' }; this.focusDlg();
+    },
     async saveSmbUser() {
-      const r = await this.api('/api/shares/users', 'POST', { username: this.f.username, password: this.f.password });
-      if (r.ok) { this.dlg = { kind: null }; this.toast(r.data.message || T('Gespeichert')); this.loadShares() } else if (r.err !== '') this.toast(r.err, 'err');
+      const name = this.f.username, r = await this.api('/api/shares/users', 'POST', { username: name, password: this.f.password });
+      if (!r.ok) { if (r.err !== '') this.toast(r.err, 'err'); return }
+      this.toast(r.data.message || T('Gespeichert')); await this.loadShares(); this.smbBack(name);
     },
     delSmbUser(u) {
-      this.ask(T('Freigabe-Benutzer „{n}“ entfernen?', { n: u }), T('Das Server-Konto selbst bleibt bestehen, nur der Netzwerkzugang wird entfernt.'), T('Entfernen'), async () => {
+      this.ask(T('Konto „{n}“ entfernen?', { n: u }), T('Es kann sich dann nicht mehr an Freigaben anmelden. Das Konto auf dem Server bleibt.'), T('Entfernen'), async () => {
         const r = await this.api(`/api/shares/users/${encodeURIComponent(u)}`, 'DELETE');
         if (r.ok) { this.toast(T('{n} entfernt', { n: u })); this.loadShares() } else if (r.err !== '') this.toast(r.err, 'err');
       }, '', true);
@@ -1218,6 +1317,7 @@ window.viewsMixin = () => {
     },
     async loadAudit() { const r = await this.api('/api/audit?limit=200'); if (r.ok) this.audit = r.data },
     actLabel: a => ACT[a] ? T(ACT[a]) : a,
+    resLabel: r => { const l = { gestartet: 'gestartet', beendet: 'beendet', fehler: 'Fehler', fehlgeschlagen: 'fehlgeschlagen', abgelehnt: 'abgelehnt', blockiert: 'blockiert' }[r]; return l ? T(l) : r },
     resCls: r => r === 'ok' ? 'ok' : ['fehlgeschlagen', 'fehler', 'abgelehnt', 'blockiert'].includes(r) ? 'err' : '',
     termTheme() {
       return this.theme === 'dark' ? { background: '#09090b', foreground: '#fafafa', cursor: '#fafafa', cursorAccent: '#09090b', selectionBackground: '#3f3f46' }

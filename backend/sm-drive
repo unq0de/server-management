@@ -3,11 +3,12 @@
 
   sm-drive list            angeschlossene USB-Laufwerke als JSON
   sm-drive mount <name>    Laufwerk unter /media/usb/<Name> einbinden (z. B. sdg oder sdg1)
-  sm-drive eject <name>    aushängen und das Gerät abschalten, damit es gefahrlos abgezogen werden kann
+  sm-drive eject <name>    aushängen und das Gerät trennen, damit es gefahrlos abgezogen werden kann
   sm-drive forget <name>   ausgeworfenes Laufwerk aus der Liste nehmen
 
-Ausgeworfene (abgeschaltete) Laufwerke bleiben bis zum Abziehen bzw. Neustart in der Liste (gemerkt in STATE).
-„mount“ schaltet so ein Laufwerk über den USB-Port wieder ein und bindet es dann ein.
+Ausgeworfene Laufwerke bleiben bis zum Abziehen bzw. Neustart in der Liste (gemerkt in STATE). Getrennt wird über
+„authorized“ des USB-Geräts, „mount“ nimmt das zurück. Den Port stromlos zu schalten (udisksctl power-off) lässt sich
+nicht an jedem USB-Controller rückgängig machen: Das Laufwerk käme dann erst nach dem Neueinstecken wieder.
 
 Wird von install.sh root-eigen nach /usr/local/sbin kopiert und prüft alle Eingaben selbst: dem Aufrufer
 (dem Dashboard-Dienst) wird nicht vertraut. Eingebunden wird nur, was lsblk als USB-Laufwerk mit einem
@@ -29,9 +30,10 @@ SVC_USER = "dashboard"
 LOCK = "/run/lock/server-management-drives.lock"
 STATE = Path("/run/server-management/ejected-drives.json")
 USBDEV = re.compile(r"^\d+-\d+(\.\d+)*$")
-PORT = re.compile(r"^/sys/devices/.+/(usb\d+|\d+-\d+(\.\d+)*)-port\d+$")
-BIN = {"lsblk": "/usr/bin/lsblk", "mount": "/usr/bin/mount", "umount": "/usr/bin/umount", "sync": "/usr/bin/sync",
-       "udisksctl": "/usr/bin/udisksctl"}
+USB_SYS = Path("/sys/bus/usb/devices")
+BLOCK = Path("/sys/block")
+SCSI_DISK = Path("/sys/class/scsi_disk")
+BIN = {"lsblk": "/usr/bin/lsblk", "mount": "/usr/bin/mount", "umount": "/usr/bin/umount", "sync": "/usr/bin/sync"}
 NAME = re.compile(r"^sd[a-z]{1,3}[0-9]{0,3}$")
 # Dateisysteme, die eingebunden werden; bei FAT/exFAT/NTFS gibt es keine Unix-Rechte, Besitz kommt aus den Optionen
 FOREIGN = {"vfat", "exfat", "ntfs"}
@@ -126,48 +128,68 @@ def save_ejected(items):
     os.replace(tmp, STATE)
 
 
-def usb_port(disk):
-    path = os.path.realpath(f"/sys/block/{disk}")
-    usbdev = next((x for x in reversed(path.split("/")) if USBDEV.match(x)), None)
-    if not usbdev:
-        return None, None
-    port = os.path.realpath(f"/sys/bus/usb/devices/{usbdev}/port")
-    return (usbdev, port) if PORT.match(port) else (None, None)
+def usb_device(disk):
+    path = os.path.realpath(BLOCK / disk)
+    return next((x for x in reversed(path.split("/")) if USBDEV.match(x)), None)
+
+
+def disconnected(usbdev):
+    try:
+        return bool(USBDEV.match(usbdev or "")) and (USB_SYS / usbdev / "authorized").read_text().strip() == "0"
+    except OSError:
+        return False
+
+
+def authorize(usbdev, on):
+    if not USBDEV.match(usbdev or ""):
+        return False
+    try:
+        (USB_SYS / usbdev / "authorized").write_text("1" if on else "0")
+        return True
+    except OSError:
+        return False
+
+
+def disconnect(disk):
+    """Das USB-Gerät trennen. Kartenleser und Docks mit mehreren Laufwerken sowie belegte Laufwerke bleiben verbunden."""
+    usbdev = usb_device(disk)
+    if not usbdev or any(x.name != disk and usb_device(x.name) == usbdev for x in BLOCK.iterdir()):
+        return None
+    if any((BLOCK / disk).glob("holders/*")) or any((BLOCK / disk).glob(f"{disk}*/holders/*")):
+        return None
+    for d in SCSI_DISK.iterdir() if SCSI_DISK.exists() else []:  # Festplatten beim Trennen anhalten (je nach Kernel-Version)
+        if (d / "device/block" / disk).exists():
+            for name in ("manage_system_start_stop", "manage_start_stop"):
+                try:
+                    (d / name).write_text("1")
+                except OSError:
+                    pass
+    return usbdev if authorize(usbdev, False) else None
 
 
 def ejected_live(live):
-    items, keep = load_ejected(), []
+    items = load_ejected()
     if not items:
         return []
-    names = {x["name"] for x in live}
-    uuids = {x["uuid"] for x in live if x["uuid"]}
-    ports = {usb_port(d)[0] for d in {x["disk"] for x in live}}
-    for e in items:
-        if e.get("usbdev") in ports or (e["uuid"] and e["uuid"] in uuids):
-            continue
-        keep.append(e)
+    keep = [e for e in items if disconnected(e.get("usbdev"))]  # abgezogen oder wieder verbunden: nicht mehr ausgeworfen
     if keep != items:
         save_ejected(keep)
+    names = {x["name"] for x in live}
     return [e for e in keep if e["name"] not in names]
 
 
 def listing():
     live = drives()
-    out = live + [{k: v for k, v in e.items() if k not in ("usbdev", "port")} | {"mountpoint": None, "readonly": False,
+    out = live + [{k: v for k, v in e.items() if k != "usbdev"} | {"mountpoint": None, "readonly": False,
                   "managed": False, "supported": True, "ejected": True} for e in ejected_live(live)]
     return out
 
 
-def power_on(e):
-    if not PORT.match(e.get("port", "")) or not os.path.exists(e["port"] + "/disable"):
-        raise DriveError("USB-Port nicht gefunden. Bitte das Laufwerk abziehen und neu einstecken.")
-    try:
-        for v in ("1", "0"):
-            with open(e["port"] + "/disable", "w") as f:
-                f.write(v)
-            time.sleep(1)
-    except OSError as err:
-        raise DriveError("USB-Port ließ sich nicht einschalten. Bitte das Laufwerk abziehen und neu einstecken.") from err
+def reconnect(e):
+    if not disconnected(e["usbdev"]):
+        raise DriveError("Laufwerk nicht gefunden (abgezogen?)")
+    if not authorize(e["usbdev"], True):
+        raise DriveError("Das Laufwerk ließ sich nicht wieder verbinden. Bitte abziehen und neu einstecken.")
     for _ in range(40):
         time.sleep(0.5)
         d = next((x for x in drives() if (e["uuid"] and x["uuid"] == e["uuid"]) or
@@ -217,8 +239,8 @@ def do_mount(name):
         e = next((x for x in ejected_live(live) if x["name"] == name), None)
         if not e:
             raise DriveError("Laufwerk nicht gefunden (abgezogen?)")
+        d = reconnect(e)
         save_ejected([x for x in load_ejected() if x["usbdev"] != e["usbdev"]])
-        d = power_on(e)
     if d["mountpoint"]:
         if d["managed"]:
             return {"message": "Laufwerk ist bereits eingebunden", "mountpoint": d["mountpoint"], "readonly": d["readonly"]}
@@ -272,18 +294,16 @@ def do_eject(name):
             os.rmdir(mp)
         except OSError:
             pass
-    # Erst abschalten, wenn keine Partition dieses Laufwerks mehr eingehängt ist
+    # Erst trennen, wenn keine Partition dieses Laufwerks mehr eingehängt ist
     if any(x["disk"] == d["disk"] and x["mountpoint"] for x in drives()):
-        return {"message": "Ausgehängt; eine andere Partition dieses Laufwerks ist noch eingebunden", "powered_off": False}
-    usbdev, port = usb_port(d["disk"])
+        return {"message": "Ausgehängt; eine andere Partition dieses Laufwerks ist noch eingebunden", "disconnected": False}
     parts = [x for x in drives() if x["disk"] == d["disk"]]
-    p = run([BIN["udisksctl"], "power-off", "-b", f"/dev/{d['disk']}", "--no-user-interaction"], timeout=60)
-    if p.returncode == 0 and usbdev:
+    usbdev = disconnect(d["disk"])
+    if usbdev:
         keep = [x for x in load_ejected() if x["usbdev"] != usbdev]
-        keep += [{k: x[k] for k in ("name", "disk", "label", "uuid", "fstype", "size", "model")} | {"usbdev": usbdev, "port": port}
-                 for x in parts]
+        keep += [{k: x[k] for k in ("name", "disk", "label", "uuid", "fstype", "size", "model")} | {"usbdev": usbdev} for x in parts]
         save_ejected(keep)
-    return {"message": "Laufwerk kann jetzt abgezogen werden", "powered_off": p.returncode == 0}
+    return {"message": "Laufwerk kann jetzt abgezogen werden", "disconnected": bool(usbdev)}
 
 
 def main(argv):

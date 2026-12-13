@@ -5,20 +5,21 @@ document.addEventListener('alpine:init', () => Alpine.data('app', () => {
   const B = b => { if (b == null) return '–'; const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0; while (b >= 1024 && i < 4) { b /= 1024; i++ } return (i && b < 100 ? b.toFixed(1) : b.toFixed(0)) + ' ' + u[i] };
   const NAV = [
     { key: 'overview', label: 'Übersicht', icon: 'layout-dashboard', min: 'viewer', group: '' },
-    { key: 'files', label: 'Dateien', icon: 'folder', min: 'operator', group: 'Dateien' },
-    { key: 'shares', feat: 'shares', label: 'Freigaben', icon: 'share-2', min: 'admin', group: 'Dateien' },
+    { key: 'files', label: 'Dateien', icon: 'folder', min: 'operator', group: 'Speicher|Gruppe' },
+    { key: 'shares', feat: 'shares', label: 'Freigaben', icon: 'share-2', min: 'admin', group: 'Speicher|Gruppe' },
     { key: 'services', label: 'Services', icon: 'server-cog', min: 'viewer', group: 'System' },
+    { key: 'vms', feat: 'vms', label: 'VM-Steuerung', icon: 'monitor', min: 'admin', group: 'System' },
     { key: 'terminal', label: 'Terminal', icon: 'terminal', min: 'admin', group: 'System' },
-    { key: 'maintenance', label: 'Systemwartung', icon: 'activity', min: 'admin', group: 'System' },
+    { key: 'maintenance', label: 'Systemwartung', icon: 'package', min: 'admin', group: 'System' },
     { key: 'power', label: 'Energie', icon: 'power', min: 'operator', group: 'System' },
-    { key: 'firewall', feat: 'firewall', label: 'Firewall', icon: 'brick-wall', min: 'admin', group: 'Netzwerk & Fernzugriff' },
-    { key: 'tunnel', feat: 'tunnel', label: 'VS Code Tunnel', icon: 'network', min: 'admin', group: 'Netzwerk & Fernzugriff' },
-    { key: 'vms', feat: 'vms', label: 'VM-Steuerung', icon: 'server', min: 'admin', group: 'Virtualisierung' },
+    { key: 'firewall', feat: 'firewall', label: 'Firewall', icon: 'brick-wall', min: 'admin', group: 'Netzwerk' },
+    { key: 'tunnel', feat: 'tunnel', label: 'VS Code Tunnel', icon: 'code-xml', min: 'admin', group: 'Netzwerk' },
     { key: 'users', label: 'Benutzer', icon: 'users', min: 'admin', group: 'Verwaltung' },
     { key: 'audit', label: 'Audit-Log', icon: 'scroll-text', min: 'admin', group: 'Verwaltung' }];
   return {
     ...window.viewsMixin(),
     ...window.transfersMixin(),
+    serverName: localStorage.getItem('serverName') || 'Server Management', _host: '',
     booting: true, user: null, view: 'overview', menu: false, theme: document.documentElement.dataset.theme,
     login: { username: '', password: '', error: '', busy: false },
     sess: { exp: 0, idle: 1800, warn: false, left: 0 }, lastAct: Date.now(), _syncAt: 0, _refreshing: false,
@@ -35,8 +36,13 @@ document.addEventListener('alpine:init', () => Alpine.data('app', () => {
     async init() {
       addEventListener('hashchange', () => this.route());
       this.$watch('view', v => this.onView(v));
+      const title = () => document.title = (this.cur ? this.cur.label + ' · ' : '') + this.serverName;
+      this.$watch('cur', title); this.$watch('serverName', title); title();
+      this.$watch('pop', (v, old) => { if (!v && old !== 'ctx') this.popReturn() ; if (this.sideMenu()) this.popShown(() => this.sidePlace()) });
+      this.$watch('dlg.kind', (k, old) => this.dlgFocus(k, old));
       if (bc) bc.onmessage = e => {
-        if (e.data === 'logout' && this.user) { this.drop(); this.toast(T('In einem anderen Fenster abgemeldet')) }
+        if (e.data?.serverName) this.setServerName(e.data.serverName);
+        else if (e.data === 'logout' && this.user) { this.drop(); this.toast(T('In einem anderen Fenster abgemeldet')) }
         else if (e.data === 'login' && !this.user) this.loadMe();
       };
       addEventListener('storage', e => {
@@ -68,7 +74,17 @@ document.addEventListener('alpine:init', () => Alpine.data('app', () => {
     },
     async loadMe() {
       const r = await fetch('/api/auth/me').catch(() => null);
-      if (r && r.ok) { this.user = await r.json(); this.sessSet(this.user); const old = this.view; this.route(); this.connect(); if (this.view === old) this.onView(this.view) }
+      if (r && r.ok) { this.user = await r.json(); this.setServerName(this.user); this.sessSet(this.user); const old = this.view; this.route(); this.connect(); if (this.view === old) this.onView(this.view) }
+    },
+    setServerName(d) {  // remembered per browser: the sign-in page shows it without the server telling strangers
+      this.serverName = d.server_name || d.hostname || 'Server Management'; this._host = d.hostname;
+      localStorage.setItem('serverName', this.serverName);
+    },
+    openServerName() { this.f = { name: this.serverName === this._host ? '' : this.serverName }; this.dlg = { kind: 'srvname' }; this.focusDlg() },
+    async saveServerName() {
+      const r = await this.api('/api/server-name', 'PUT', { name: this.f.name });
+      if (!r.ok) { if (r.err) this.toast(r.err, 'err'); return }
+      this.setServerName(r.data); bc && bc.postMessage({ serverName: r.data }); this.dlg = { kind: null }; this.toast(T('Servername geändert'));
     },
     async doLogin() {
       const l = this.login; l.busy = true; l.error = '';
@@ -143,11 +159,10 @@ document.addEventListener('alpine:init', () => Alpine.data('app', () => {
       const s = this.s, h = this.hist; if (!s) return [];
       const d = s.disks.find(x => x.mount === '/') || s.disks[0];
       return [
-        { key: 'cpu', label: 'CPU', icon: 'cpu', val: s.cpu.percent.toFixed(0) + '%', sub: T('{n} Kerne · Load {l}', { n: s.cpu.cores, l: s.load.join(' · ') }), pct: s.cpu.percent, h: [h.cpu], smax: 100 },
-        { key: 'ram', label: T('Arbeitsspeicher'), icon: 'memory-stick', val: s.ram.percent.toFixed(0) + '%', sub: T('{a} von {b}', { a: B(s.ram.used), b: B(s.ram.total) }), pct: s.ram.percent, h: [h.ram], smax: 100 },
-        { key: 'disk', label: T('Festplatte'), icon: 'hard-drive', val: d ? d.percent.toFixed(0) + '%' : '–', sub: d ? T('{a} von {b} · {m}', { a: B(d.used), b: B(d.total), m: d.mount }) : T('kein Laufwerk'), pct: d ? d.percent : 0 },
-        { key: 'net', label: T('Netzwerk'), icon: 'network', val: '↓ ' + this.rate(s.net.rx_bps), sub: '↑ ' + this.rate(s.net.tx_bps), h: [h.rx, h.tx], smax: Math.max(...h.rx, ...h.tx, 1024) * 1.2 },
-        { key: 'up', label: T('Laufzeit'), icon: 'clock', val: this.uptime(s.uptime), sub: s.hostname },
+        { key: 'cpu', label: 'CPU', val: s.cpu.percent.toFixed(0) + '%', sub: T('{n} Kerne · Load {l}', { n: s.cpu.cores, l: s.load.join(' · ') }), pct: s.cpu.percent, h: [h.cpu], smax: 100 },
+        { key: 'ram', label: T('Arbeitsspeicher'), val: s.ram.percent.toFixed(0) + '%', sub: T('{a} von {b}', { a: B(s.ram.used), b: B(s.ram.total) }), pct: s.ram.percent, h: [h.ram], smax: 100 },
+        { key: 'disk', label: T('Festplatte'), val: d ? d.percent.toFixed(0) + '%' : '–', sub: d ? T('{a} von {b} · {m}', { a: B(d.used), b: B(d.total), m: d.mount }) : T('kein Laufwerk'), pct: d ? d.percent : 0 },
+        { key: 'net', label: T('Netzwerk'), val: '↓ ' + this.rate(s.net.rx_bps), sub: '↑ ' + this.rate(s.net.tx_bps), h: [h.rx, h.tx], smax: Math.max(...h.rx, ...h.tx, 1024) * 1.2 },
       ].filter(Boolean);
     },
   };

@@ -31,7 +31,7 @@ except ImportError:
     sys.exit(3)
 from checks import folder_problem, inside, ip_problem, password_problem
 
-NAMES = {"shares": "Network shares", "drives": "USB drives", "firewall": "Firewall", "vms": "Virtual machines", "tunnel": "VS Code Tunnel"}
+NAMES = {"shares": "Network shares", "drives": "External drives", "firewall": "Firewall", "vms": "Virtual machines", "tunnel": "VS Code Tunnel"}
 # Steps of the engine in their order (`phase <id>` in install.sh); the third value is the feature a step belongs to
 PHASES = [("packages", "Packages", None), ("system", "Service user and folders", None), ("python", "Python environment", None),
           ("files", "File permissions", None), ("home", "Home folder", None), ("helpers", "System helpers", None),

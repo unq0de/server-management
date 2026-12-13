@@ -107,8 +107,8 @@ def test_drive_names(operator, fake, name):
 
 def test_drive_eject(operator, fake):
     fake.on("sm-drive", ["list"], DRIVES)
-    fake.on("sm-drive", ["eject"], {"message": "Laufwerk kann jetzt abgezogen werden", "powered_off": True})
-    assert operator.post("/api/drives/sdc1/eject").json()["powered_off"] is True
+    fake.on("sm-drive", ["eject"], {"message": "Laufwerk kann jetzt abgezogen werden", "disconnected": True})
+    assert operator.post("/api/drives/sdc1/eject").json()["disconnected"] is True
     assert operator.post("/api/drives/sdz1/eject").status_code == 404
 
 

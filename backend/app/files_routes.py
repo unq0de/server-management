@@ -353,7 +353,7 @@ def list_dir(path: str = "", hidden: bool = False, user=Depends(require("operato
                     continue
                 if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
                     continue
-                out.append({**entry(e.name, full, st, shared.get(target)), "link": target in linked, "shareable": in_base(target, c)})
+                out.append({**entry(e.name, full, st, shared.get(target)), "link": target in linked, "shareable": stat.S_ISREG(st.st_mode) or in_base(target, c)})
                 if len(out) >= LIST_LIMIT:
                     truncated = True
                     break
@@ -408,7 +408,7 @@ def search(path: str = "", q: str = "", hidden: bool = False, user=Depends(requi
                     if isdir and full not in SEARCH_SKIP:
                         found.append(full)
                     if (isdir or stat.S_ISREG(st.st_mode)) and all(w in e.name.lower() for w in words):
-                        out.append({**entry(e.name, full, st, shared.get(full)), "link": full in linked, "shareable": in_base(full, c),
+                        out.append({**entry(e.name, full, st, shared.get(full)), "link": full in linked, "shareable": not isdir or in_base(full, c),
                                     "dir_path": d})
                         if len(out) >= SEARCH_MAX:
                             reason = "max"; break

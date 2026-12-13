@@ -1,22 +1,23 @@
 #!/usr/bin/env bash
-# Stops Server Management, its web shells, the VS Code Tunnel and the Caddy container. Data is kept.
-# Usage: sudo ./stop.sh [--disable] [--status]
+# Stops the dashboard, its web shells, the web server (Caddy) and the VS Code Tunnel. Data is kept.
 set -uo pipefail
 
 usage() { cat <<'TXT'
-Usage: sudo ./stop.sh [--disable] [--status]
-  (none)      stop the dashboard, web shells, a manually started uvicorn, the VS Code Tunnel and Caddy
-  --disable   also turn off autostart of the dashboard service at boot
+Usage: sudo ./stop.sh [--disable] [--status] [--yes]
+  (none)      stop the dashboard, its web shells, the web server and the VS Code Tunnel
+  --disable   also don't start the dashboard at boot any more
   --status    only show what is running, stop nothing
-Start again:  sudo ./install.sh
+  --yes       don't ask if files are being uploaded or copied
+Start again:  sudo ./restart.sh
 TXT
 }
 
-DISABLE=0; STATUS=0
+DISABLE=0 STATUS=0 YES=0
 for a in "$@"; do
   case "$a" in
     --disable) DISABLE=1 ;;
     --status) STATUS=1 ;;
+    --yes|-y) YES=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $a" >&2; usage >&2; exit 1 ;;
   esac
@@ -24,157 +25,75 @@ done
 
 [ "$(id -u)" -eq 0 ] || { echo "Please run with sudo: sudo ./stop.sh" >&2; exit 1; }
 PROJECT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
-
-listeners() {
-  local p l
-  for p in 8000 443 80; do
-    while IFS= read -r l; do
-      [ -n "$l" ] && printf 'Port %-5s in use: %s\n' "$p" "$(echo "$l" | tr -s ' ' | cut -c1-150)"
-    done < <(ss -ltnpH "sport = :$p" 2>/dev/null)
-  done
-}
-
-status() {
-  printf 'Dashboard service (server-management): %s\n' "$(systemctl is-active server-management 2>/dev/null || true)"
-  printf 'Autostart at boot:                      %s\n' "$(systemctl is-enabled server-management 2>/dev/null || true)"
-  if command -v docker >/dev/null; then
-    printf 'Caddy container:                        %s\n' "$(docker inspect -f '{{.State.Status}}' server-management-caddy 2>/dev/null || echo 'not present')"
-  fi
-  if [ -x /usr/local/sbin/sm-admin ] && [ -f /etc/server-management/config.json ]; then
-    printf 'VS Code Tunnel status:                  %s\n' "$(/usr/local/sbin/sm-admin tunnel status 2>/dev/null || echo 'status not available')"
-  else
-    printf 'VS Code Tunnel service:                 %s\n' "$(systemctl is-active server-management-code-tunnel 2>/dev/null || true)"
-  fi
-  listeners
-  return 0
-}
-
+. "$PROJECT/installer/common.sh"
 if [ "$STATUS" = 1 ]; then status; exit 0; fi
 
-FAILED=0
-
-svc_state() { systemctl show -p ActiveState --value server-management 2>/dev/null; }
-# Is apt/dpkg (maintenance) running inside the service right now? Then it must not be killed.
-busy_job() {
-  local cg pid c
-  cg="$(systemctl show -p ControlGroup --value server-management 2>/dev/null)"
-  [ -n "$cg" ] && [ -r "/sys/fs/cgroup$cg/cgroup.procs" ] || return 0
-  while read -r pid; do
-    c="$(cat "/proc/$pid/comm" 2>/dev/null)"
-    case "$c" in apt|apt-get|dpkg|unattended-upgr*) echo "$c"; return 0 ;; esac
-  done < "/sys/fs/cgroup$cg/cgroup.procs"
-}
-
-step "Stop the dashboard service (also closes all open web shell sessions)"
-systemctl stop --no-block server-management
-waited=0
-while [ "$(svc_state)" = active ] || [ "$(svc_state)" = deactivating ]; do
-  if [ "$waited" -ge 20 ]; then
-    job="$(busy_job)"
-    if [ -n "$job" ]; then
-      [ $((waited % 30)) -eq 20 ] && echo "Waiting for running maintenance ($job), this can take a while …"
-    else
-      echo "The service does not respond to stopping, killing its processes"
-      systemctl kill --signal=SIGKILL server-management || true
-    fi
-  fi
-  sleep 1; waited=$((waited + 1))
-  [ "$waited" -ge 2200 ] && break
-done
-systemctl reset-failed server-management 2>/dev/null || true
-if [ "$(svc_state)" != active ] && [ "$(svc_state)" != deactivating ]; then
-  echo "Dashboard service and its processes stopped (after ${waited} s)"
-else
-  echo "ERROR: dashboard service is still running or could not be stopped (see: journalctl -u server-management -n 30)" >&2
-  FAILED=1
-fi
-
-step "Stop the Caddy container"
-if command -v docker >/dev/null; then
-  if ( cd "$PROJECT" && docker compose stop -t 5 caddy ); then
-    echo "Caddy container stopped"
-  elif docker inspect server-management-caddy >/dev/null 2>&1 && docker stop -t 5 server-management-caddy >/dev/null; then
-    echo "Caddy container stopped via Docker"
-  else
-    echo "ERROR: Caddy could not be stopped" >&2
-    FAILED=1
-  fi
-else
-  if systemctl is-active -q server-management-caddy 2>/dev/null; then
-    echo "ERROR: Docker is missing, the Caddy container could not be stopped" >&2
-    FAILED=1
-  else
-    echo "Docker not found; no running Caddy system service detected"
-  fi
-fi
-
-step "Stop the VS Code Tunnel"
-if [ -x /usr/local/sbin/sm-admin ] && [ -f /etc/server-management/config.json ]; then
-  tunnel_result="$(/usr/local/sbin/sm-admin tunnel stop 2>&1)" || {
-    echo "ERROR: the VS Code Tunnel could not be stopped: $tunnel_result" >&2
-    FAILED=1
-  }
-  [ -n "${tunnel_result:-}" ] && echo "$tunnel_result"
-elif systemctl is-active -q server-management-code-tunnel 2>/dev/null; then
-  if systemctl stop server-management-code-tunnel; then echo "VS Code Tunnel service stopped"; else
-    echo "ERROR: the VS Code Tunnel service could not be stopped" >&2
-    FAILED=1
-  fi
-else
-  echo "No installed VS Code Tunnel detected"
-fi
-
-step "Check for a manually started dashboard on port 8000"
-if command -v ss >/dev/null; then
-  mapfile -t pids < <(ss -ltnpH 'sport = :8000' 2>/dev/null | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' | sort -u)
-  for pid in "${pids[@]}"; do
-    [ -r "/proc/$pid/cmdline" ] || continue
-    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline")"
-    cwd="$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)"
-    if [[ "$cmdline" == *uvicorn* && "$cmdline" == *app.main:app* && ( "$cwd" == "$PROJECT/backend" || "$cmdline" == *"$PROJECT/backend"* ) ]]; then
-      echo "Stopping manually started Server Management (PID $pid)"
-      kill -TERM "$pid" 2>/dev/null || true
-      for _ in 1 2 3 4 5; do
-        kill -0 "$pid" 2>/dev/null || break
-        sleep 1
-      done
-      if kill -0 "$pid" 2>/dev/null; then
-        echo "Process PID $pid does not respond to SIGTERM; killing it" >&2
-        kill -KILL "$pid" 2>/dev/null || true
+stopping() { case "$(svc_state)" in active|deactivating) return 0 ;; *) return 1 ;; esac; }
+stop_dashboard() {
+  local waited=0 job told=''
+  systemctl stop --no-block "$SVC"
+  while stopping && [ "$waited" -lt 2200 ]; do
+    if [ "$waited" -ge 3 ]; then
+      job="$(busy_job)"
+      if [ -n "$job" ]; then
+        [ "$job" = "$told" ] || { note "$job"; told="$job"; }
+      elif [ "$waited" -ge 20 ]; then
+        echo "The service did not react and was killed"
+        systemctl kill --signal=SIGKILL "$SVC" || true
       fi
     fi
+    sleep 1; waited=$((waited + 1))
   done
-else
-  echo "ERROR: 'ss' is missing; port 8000 cannot be checked" >&2
-  FAILED=1
-fi
-
-if [ "$DISABLE" = 1 ]; then
-  step "Turn off autostart"
-  if systemctl disable server-management; then
-    echo "Autostart turned off"
+  if stopping; then journalctl -u "$SVC" -n 25 --no-pager; return 1; fi
+  systemctl reset-failed "$SVC" 2>/dev/null || true
+  stop_manual
+}
+# A dashboard started by hand on port 8000; only if the process clearly belongs to this project
+stop_manual() {
+  local pid cmdline cwd
+  for pid in $(ss -ltnpH 'sport = :8000' 2>/dev/null | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' | sort -u); do
+    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" || continue
+    cwd="$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)"
+    [[ "$cmdline" == *uvicorn* && "$cmdline" == *app.main:app* && ( "$cwd" == "$PROJECT/backend" || "$cmdline" == *"$PROJECT/backend"* ) ]] || continue
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in 1 2 3 4 5; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+    if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+  done
+}
+stop_caddy() {
+  command -v docker >/dev/null || { echo "Docker is missing"; return 1; }
+  docker inspect "$CADDY" >/dev/null 2>&1 || return 0
+  ( cd "$PROJECT" && docker compose stop -t 5 caddy ) || docker stop -t 5 "$CADDY"
+}
+stop_tunnel() {
+  if [ -x /usr/local/sbin/sm-admin ] && [ -f /etc/server-management/config.json ]; then
+    /usr/local/sbin/sm-admin tunnel stop
   else
-    echo "ERROR: autostart could not be turned off" >&2
-    FAILED=1
+    systemctl stop "$TUNNEL"
   fi
+}
+
+confirm_transfers
+step "Stopping the dashboard" "Dashboard stopped" stop_dashboard
+step "Stopping the web server" "Web server stopped" stop_caddy
+if systemctl is-active -q "$TUNNEL" 2>/dev/null || { [ -x /usr/local/sbin/sm-admin ] && [ -f /etc/server-management/config.json ]; }; then
+  step "Stopping the VS Code Tunnel" "VS Code Tunnel stopped" stop_tunnel
+fi
+if [ "$DISABLE" = 1 ]; then
+  step "Turning off the start at boot" "No longer starts at boot" systemctl disable "$SVC"
 fi
 
-step "Result"
-# The kernel releases ports with a short delay: wait up to 5 s before reporting an error
+# The kernel releases ports with a short delay: wait up to 5 s before reporting one
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   ss -ltnH 'sport = :8000 or sport = :80 or sport = :443' 2>/dev/null | grep -q . || break
   sleep 0.5
 done
-status
-if ss -ltnH 'sport = :8000' 2>/dev/null | grep -q .; then
-  echo "ERROR: port 8000 is still in use. A process that does not clearly belong to Server Management was not stopped." >&2
-  FAILED=1
-fi
-if ss -ltnH 'sport = :80' 2>/dev/null | grep -q . || ss -ltnH 'sport = :443' 2>/dev/null | grep -q .; then
-  echo "ERROR: port 80 or 443 is still in use. The listener does not belong to the stopped Caddy container and was not stopped; it can block the next start." >&2
-  FAILED=1
-fi
 echo
-echo "Start again: sudo ./install.sh   (starts everything)"
+for p in 8000 443 80; do
+  user="$(port_user "$p")"
+  [ -z "$user" ] || { echo "Port $p is still used by another program: $user. It was not stopped."; FAILED=1; }
+done
+if [ "$FAILED" = 0 ]; then echo "Server Management is stopped."; else echo "Not everything could be stopped."; fi
+echo "Start again: sudo ./restart.sh"
+[ "$DISABLE" = 0 ] || echo "To start it at boot again: sudo ./install.sh"
 exit "$FAILED"

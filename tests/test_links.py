@@ -116,11 +116,39 @@ def test_link_dies_with_file_and_type_change(admin, storage):
 
 
 def test_link_paths_validated(admin, storage):
-    assert admin.post("/api/links", json={"path": "/etc/passwd"}).status_code == 403
     assert admin.post("/api/links", json={"path": str(SECRET)}).status_code == 403
-    (ADMIN_ONLY / "adm.txt").write_text("a")
-    assert admin.post("/api/links", json={"path": str(ADMIN_ONLY / "adm.txt")}).status_code == 403
+    assert admin.post("/api/links", json={"path": str(SECRET / "x.txt")}).status_code == 403
+    assert admin.post("/api/links", json={"path": str(core.DATA_DIR) + "/.env"}).status_code == 403
+    assert admin.post("/api/links", json={"path": "/etc/passwd"}).status_code == 403  # outside of admin_roots
     assert admin.post("/api/links", json={"path": str(storage / "missing")}).status_code == 410
+
+
+def test_file_outside_storage(admin, operator):
+    f = ADMIN_ONLY / "adm.txt"
+    f.write_text("hello")
+    (ADMIN_ONLY / "dir").mkdir(exist_ok=True)
+    e = {x["name"]: x["shareable"] for x in admin.get("/api/files/list", params={"path": str(ADMIN_ONLY)}).json()["entries"]}
+    assert e["adm.txt"] is True and e["dir"] is False
+    assert operator.post("/api/links", json={"path": str(f)}).status_code == 403
+    link = make(admin, f)
+    assert new_client().get(f"/s/{link['token']}/file").text == "hello"
+    assert admin.post("/api/links", json={"path": str(ADMIN_ONLY / "dir")}).status_code == 403
+    f.chmod(0)
+    try:
+        assert admin.post("/api/links", json={"path": str(f)}).status_code == 403
+        assert new_client().get(f"/s/{link['token']}/file").status_code == 404
+    finally:
+        f.chmod(0o644)
+
+
+def test_link_cannot_be_redirected_by_symlink(admin, storage):
+    (ADMIN_ONLY / "adm.txt").write_text("private")
+    (storage / "f").write_text("x")
+    link = make(admin, storage / "f")
+    (storage / "f").unlink()
+    (storage / "f").symlink_to(ADMIN_ONLY / "adm.txt")
+    for part in ("", "/file", "/file?inline=1"):
+        assert new_client().get(f"/s/{link['token']}{part}").status_code == 404
 
 
 @pytest.mark.parametrize("tok", ["short", "x" * 65, "bad$token$" * 3, "../../etc/passwd"])

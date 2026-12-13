@@ -7,7 +7,7 @@ from app import i18n
 NODE = shutil.which("node")
 
 
-@pytest.mark.parametrize("script", ["install.sh", "restart.sh", "stop.sh"])
+@pytest.mark.parametrize("script", ["install.sh", "restart.sh", "stop.sh", "installer/common.sh"])
 def test_shell_syntax(script):
     p = subprocess.run(["bash", "-n", str(ROOT / script)], capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
@@ -58,7 +58,7 @@ def test_install_ip_detection_command():
 
 
 SAME_IN_EN = {"{c} CPU · {m} GB", "Details", "Hardware", "Firmware: {f}", "CD/DVD", "Snapshots", "Name (optional)", "Name", "RAM (GB)",
-              "Firmware", "UEFI + TPM (Windows 11)", "{n}: {l}", "Port {p}", "{a} {w}?"}
+              "Firmware", "UEFI + TPM (Windows 11)", "{n}: {l}", "Port {p}", "{a} {w}?", "Live", "Status"}
 
 
 @pytest.mark.skipif(not NODE, reason="node not installed")

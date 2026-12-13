@@ -1,22 +1,21 @@
 #!/usr/bin/env bash
-# Restarts Server Management (dashboard service) and the Caddy container.
-# The VS Code Tunnel is deliberately NOT touched, so a running tunnel session is kept.
-# Usage: sudo ./restart.sh [--status]
+# Starts or restarts the dashboard and its web server (Caddy). The VS Code Tunnel is deliberately not touched.
 set -uo pipefail
 
 usage() { cat <<'TXT'
-Usage: sudo ./restart.sh [--status]
-  (none)     restart the dashboard service and Caddy (the VS Code Tunnel is left alone)
+Usage: sudo ./restart.sh [--status] [--yes]
+  (none)     start or restart the dashboard and its web server (the VS Code Tunnel is left alone)
   --status   only show what is running
-Note: open web shell sessions in the dashboard are closed.
-After changes to unit files, sudoers or dependencies use this instead: sudo ./install.sh
+  --yes      don't ask if files are being uploaded or copied
+Open web shells in the dashboard are closed. To update, use sudo ./install.sh instead.
 TXT
 }
 
-STATUS=0
+STATUS=0 YES=0
 for a in "$@"; do
   case "$a" in
     --status) STATUS=1 ;;
+    --yes|-y) YES=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $a" >&2; usage >&2; exit 1 ;;
   esac
@@ -24,63 +23,36 @@ done
 
 [ "$(id -u)" -eq 0 ] || { echo "Please run with sudo: sudo ./restart.sh" >&2; exit 1; }
 PROJECT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
-
-status() {
-  printf 'Dashboard service (server-management): %s\n' "$(systemctl is-active server-management 2>/dev/null || true)"
-  if command -v docker >/dev/null; then
-    printf 'Caddy container:                        %s\n' "$(docker inspect -f '{{.State.Status}}' server-management-caddy 2>/dev/null || echo 'not present')"
-  fi
-  printf 'VS Code Tunnel (unchanged):             %s\n' "$(systemctl is-active server-management-code-tunnel 2>/dev/null || true)"
-}
-
+. "$PROJECT/installer/common.sh"
 if [ "$STATUS" = 1 ]; then status; exit 0; fi
 
-FAILED=0
-
-# Is apt/dpkg (maintenance) running inside the service right now? Then systemd waits until it has finished (TimeoutStopSec=35min).
-busy_job() {
-  local cg pid c
-  cg="$(systemctl show -p ControlGroup --value server-management 2>/dev/null)"
-  [ -n "$cg" ] && [ -r "/sys/fs/cgroup$cg/cgroup.procs" ] || return 0
-  while read -r pid; do
-    c="$(cat "/proc/$pid/comm" 2>/dev/null)"
-    case "$c" in apt|apt-get|dpkg|unattended-upgr*) echo "$c"; return 0 ;; esac
-  done < "/sys/fs/cgroup$cg/cgroup.procs"
+restart_dashboard() {
+  local pid waited=0 job told=''
+  systemctl restart "$SVC" & pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$waited" -ge 3 ]; then job="$(busy_job)"; [ -z "$job" ] || [ "$job" = "$told" ] || { note "$job"; told="$job"; }; fi
+    sleep 1; waited=$((waited + 1))
+  done
+  wait "$pid"
+  sleep 1  # a service that fails right at the start counts as running for a moment
+  systemctl is-active -q "$SVC" || { journalctl -u "$SVC" -n 25 --no-pager; return 1; }
+}
+restart_caddy() {
+  command -v docker >/dev/null || { echo "Docker is missing. Run sudo ./install.sh."; return 1; }
+  cd "$PROJECT" || return 1
+  if docker inspect "$CADDY" >/dev/null 2>&1; then docker compose restart -t 5 caddy; else docker compose up -d caddy; fi
 }
 
-step "Restart the dashboard service (closes open web shell sessions)"
-job="$(busy_job)"
-[ -n "$job" ] && echo "Note: maintenance is running ($job). The restart waits until it has finished …"
-if systemctl restart server-management; then
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    systemctl is-active -q server-management && break
-    sleep 0.5
-  done
-fi
-if systemctl is-active -q server-management; then
-  echo "Dashboard service is running again"
-else
-  echo "ERROR: dashboard service is not active:" >&2
-  journalctl -u server-management -n 25 --no-pager >&2
-  FAILED=1
-fi
+confirm_transfers
+drives="$(external_drives)"
+step "Restarting the dashboard" "Dashboard running" restart_dashboard
+step "Restarting the web server" "Web server running" restart_caddy
 
-step "Restart the Caddy container"
-if command -v docker >/dev/null; then
-  if docker inspect server-management-caddy >/dev/null 2>&1; then
-    ( cd "$PROJECT" && docker compose restart -t 5 caddy ) || FAILED=1
-  else
-    echo "Container missing, creating it"
-    ( cd "$PROJECT" && docker compose up -d caddy ) || FAILED=1
-  fi
-  [ "$FAILED" = 0 ] && echo "Caddy is running again"
+echo
+if [ "$FAILED" = 0 ]; then
+  echo "Server Management is running: $(address)"
 else
-  echo "ERROR: Docker is missing, Caddy could not be restarted" >&2
-  FAILED=1
+  echo "Not everything is running. If it doesn't work the next time either, run sudo ./install.sh."
 fi
-
-step "Result"
-status
-[ "$FAILED" = 0 ] && echo "Done. The VS Code Tunnel was not touched."
+[ "$(external_drives)" -ge "$drives" ] || echo "External drives were unmounted. Mount them again in Files."
 exit "$FAILED"

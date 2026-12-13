@@ -11,7 +11,7 @@ from urllib.parse import parse_qs
 from . import i18n
 from .i18n import t
 from .core import audit, check_rate, db, rate_hit, require, verify, ph
-from .files_routes import kind_of, load_cfg, resolve, valid_name, zip_response
+from .files_routes import PERM, eff, in_base, kind_of, load_cfg, resolve, valid_name, zip_response
 
 r = APIRouter(prefix="/api/links")
 pub = APIRouter(prefix="/s")
@@ -24,6 +24,16 @@ class LinkIn(BaseModel):
     path: Annotated[str, StringConstraints(min_length=1, max_length=4096)]
     hours: Annotated[int, Field(ge=1, le=24 * 365)] | None = None
     password: Annotated[str, StringConstraints(min_length=6, max_length=128)] | None = None
+
+
+def link_target(raw):
+    """Einzelne Dateien dürfen überall liegen, wo Admins im Dateibrowser hinkommen, Ordner nur in den Speicherorten.
+    Gesperrte Ordner (Projekt, Daten, /proc …) lehnt resolve() immer ab."""
+    c = eff({"role": "admin"})
+    p, _ = resolve(raw, c)
+    if os.path.isdir(p) and not in_base(p, c):
+        raise HTTPException(403, "Download-Links für Ordner gehen nur in den Speicherorten. Diesen Ordner stattdessen als Netzwerkfreigabe teilen.")
+    return p, in_base(p, c)
 
 
 def _row(x):
@@ -42,9 +52,13 @@ def list_links(admin=Depends(require("admin"))):
 
 @r.post("")
 def create_link(body: LinkIn, admin=Depends(require("admin"))):
-    p, _ = resolve(body.path)
+    p, _ = link_target(body.path)
     if not os.path.exists(p):
         raise HTTPException(410, "Eintrag existiert nicht mehr")
+    if not (os.path.isdir(p) or os.path.isfile(p)):
+        raise HTTPException(400, "Das ist keine Datei")
+    if not os.access(p, os.R_OK):
+        raise HTTPException(403, PERM)
     token, name = secrets.token_urlsafe(24), valid_name(os.path.basename(body.path.rstrip("/")) or os.path.basename(p))
     exp = int(time.time()) + body.hours * 3600 if body.hours else None
     with db() as c:
@@ -76,16 +90,16 @@ def human(n):
 def page(body, status=200):
     doc = f"""<!doctype html><html lang="{i18n.LANG.get()}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
 <title>{t("Geteilte Datei")}</title><style>
-:root{{color-scheme:light dark;--bg:#f4f5f8;--card:#fff;--text:#161a23;--muted:#667085;--accent:#4c5fe0;--border:#e2e5ec;--err:#d92d20}}
-@media(prefers-color-scheme:dark){{:root{{--bg:#0a0c11;--card:#11141b;--text:#e8ebf2;--muted:#8b93a7;--accent:#7b8cff;--border:#222836;--err:#f85149}}}}
-*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:16px;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}}
-.c{{width:100%;max-width:560px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:24px}}
-h1{{font-size:18px;margin:0 0 4px;overflow-wrap:anywhere}}p{{margin:6px 0;color:var(--muted)}}
-.b{{display:inline-block;margin-top:16px;padding:10px 18px;border-radius:10px;background:var(--accent);color:#fff;text-decoration:none;font-weight:600;border:0;font:inherit;font-weight:600;cursor:pointer}}
-input{{width:100%;margin-top:12px;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:transparent;color:inherit;font:inherit}}
-video,img,audio{{display:block;width:100%;max-height:60vh;margin-top:16px;border-radius:10px;background:#000;object-fit:contain}}audio{{background:none}}
+:root{{color-scheme:light dark;--bg:#fafafa;--card:#fff;--text:#09090b;--muted:#64646c;--accent:#18181b;--on-accent:#fafafa;--border:#e4e4e7;--err:#c81e1e}}
+@media(prefers-color-scheme:dark){{:root{{--bg:#09090b;--card:#101012;--text:#fafafa;--muted:#a1a1aa;--accent:#fafafa;--on-accent:#18181b;--border:#27272a;--err:#f87171}}}}
+*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:16px;background:var(--bg);color:var(--text);font:14px/1.5 Inter,system-ui,sans-serif}}
+.c{{width:100%;max-width:560px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:24px}}
+h1{{font-size:16px;font-weight:600;margin:0 0 4px;overflow-wrap:anywhere}}p{{margin:6px 0;color:var(--muted)}}
+.b{{display:inline-block;margin-top:16px;padding:8px 16px;border-radius:6px;background:var(--accent);color:var(--on-accent);text-decoration:none;border:0;font:inherit;font-weight:500;cursor:pointer}}
+input{{width:100%;margin-top:12px;padding:8px 12px;border-radius:6px;border:1px solid var(--border);background:transparent;color:inherit;font:inherit;font-size:16px}}
+video,img,audio{{display:block;width:100%;max-height:60vh;margin-top:16px;border-radius:6px;background:#000;object-fit:contain}}audio{{background:none}}
 ul{{list-style:none;padding:0;margin:14px 0 0;max-height:40vh;overflow:auto;border-top:1px solid var(--border)}}li{{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid var(--border);overflow-wrap:anywhere}}li span{{color:var(--muted);white-space:nowrap}}
-.e{{color:var(--err)}}</style></head><body><div class="c">{body}</div></body></html>"""
+.e{{color:var(--err)}}:focus-visible{{outline:2px solid var(--muted);outline-offset:2px}}</style></head><body><div class="c">{body}</div></body></html>"""
     return HTMLResponse(doc, status_code=status, headers=SECURITY)
 
 
@@ -102,10 +116,12 @@ def find(token):
     if not row or (row["expires"] and row["expires"] <= time.time()):
         return None, None
     try:
-        p, _ = resolve(row["path"])
+        p, stored = link_target(row["path"])
     except HTTPException:
         return None, None
-    if not os.path.exists(p) or bool(row["is_dir"]) != os.path.isdir(p):
+    if p != row["path"] and not stored:  # nachträglich durch einen Symlink ersetzt: darf nicht aus den Speicherorten herausführen
+        return None, None
+    if not os.path.exists(p) or bool(row["is_dir"]) != os.path.isdir(p) or not os.access(p, os.R_OK):
         return None, None
     return row, p
 

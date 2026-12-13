@@ -69,6 +69,7 @@ def init_db():
         c.execute("""CREATE TABLE IF NOT EXISTS links(
             id INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL, path TEXT NOT NULL, is_dir INTEGER NOT NULL, name TEXT NOT NULL,
             pw_hash TEXT, expires INTEGER, created TEXT NOT NULL, created_by TEXT, downloads INTEGER NOT NULL DEFAULT 0)""")
+        c.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS places(user_id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS metrics(ts INTEGER PRIMARY KEY, cpu REAL, ram REAL, temp REAL, rx REAL, tx REAL, rd REAL, wr REAL)")
         c.execute("CREATE TABLE IF NOT EXISTS favorites(user_id INTEGER NOT NULL, service TEXT NOT NULL, PRIMARY KEY(user_id, service))")
@@ -142,7 +143,7 @@ def current_user(request: Request):
 # Optionale Funktionen: install.sh fragt sie ab und schreibt die Auswahl nach features.json (root-eigen).
 # Fehlt die Datei (ältere Installation), gelten alle als ausgewählt. Aktiv ist eine Funktion nur, wenn sie auch installiert ist.
 FEATURES_FILE = Path(os.environ.get("SM_FEATURES_CONFIG", "/etc/server-management/features.json"))
-FEATURE_NEEDS = {"shares": "/usr/sbin/smbd", "drives": "/usr/bin/udisksctl", "firewall": "/usr/sbin/ufw",
+FEATURE_NEEDS = {"shares": "/usr/sbin/smbd", "drives": "/usr/bin/ntfs-3g", "firewall": "/usr/sbin/ufw",
                  "vms": "/usr/bin/virsh", "tunnel": "/etc/server-management/config.json"}
 
 
