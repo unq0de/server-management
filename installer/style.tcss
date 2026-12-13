@@ -1,0 +1,25 @@
+Screen { background: $background; padding: 1 2; }
+#top { height: 1; margin-bottom: 1; max-width: 76; }
+#name { width: 1fr; text-style: bold; }
+#where { width: auto; color: #8b929a; }
+#body { height: 1fr; max-width: 76; background: $background; scrollbar-size-vertical: 1; }
+.title { color: #8b929a; margin: 0 0 1 0; }
+.later { margin: 1 0 1 0; }
+.note { color: #8b929a; padding-left: 6; height: auto; }
+#folders { height: auto; }
+Choice, Folder { height: 1; width: 100%; background: $background; }
+Input, Input:focus { background: $panel; margin: 0 0 0 2; width: 48; color: $foreground; }
+Input#ip, Input#pw1, Input#pw2 { margin: 0 0 0 6; width: 34; }
+Input#add, Input#add:focus { margin: 1 0 0 2; }
+Input#pw2, Input#pw2:focus { margin: 1 0 0 6; }
+.hide { display: none; }
+.row { height: auto; margin-bottom: 1; }
+.k { width: 16; color: #8b929a; }
+.v { width: 1fr; height: auto; }
+#error { height: 1; max-width: 76; }
+#buttons { height: 1; margin-top: 1; }
+Button, Button:hover { background: $panel; color: $foreground; margin-right: 2; padding: 0 2; min-width: 10; width: auto; text-style: none; }
+Button:focus { background: $primary; color: #0b1016; text-style: bold; }
+#keys { height: 1; margin-top: 1; color: #8b929a; }
+#steps { height: auto; }
+#log { height: 1fr; margin-top: 1; }

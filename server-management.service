@@ -1,0 +1,19 @@
+[Unit]
+Description=Server Management Dashboard (FastAPI)
+After=network.target
+
+[Service]
+User=dashboard
+Group=dashboard
+WorkingDirectory=@PROJECT@/backend
+EnvironmentFile=-/var/lib/server-management/.env
+Environment=SM_DATA_DIR=/var/lib/server-management
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=@PROJECT@/backend/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --timeout-graceful-shutdown 5
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=35min
+# Deliberately NO NoNewPrivileges: sudo (systemctl) must work from the service and the web shell.
+
+[Install]
+WantedBy=multi-user.target

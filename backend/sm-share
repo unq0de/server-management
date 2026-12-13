@@ -1,0 +1,463 @@
+#!/usr/bin/python3 -I
+"""Privilegierter Helfer (per sudo als root): SMB-Netzwerkfreigaben (Samba) und Freigabe-Benutzer verwalten.
+
+  sm-share status                  Zustand von Samba als JSON
+  sm-share set                     Freigabe anlegen/ändern (JSON auf stdin)
+  sm-share remove <name>           Freigabe entfernen
+  sm-share user-set <benutzer>     SMB-Passwort setzen/ändern (Passwort auf stdin)
+  sm-share user-del <benutzer>     SMB-Benutzer entfernen
+  sm-share setup                   (von install.sh) Include-Zeile, Dienst, Konfiguration herstellen
+
+Wird von install.sh root-eigen nach /usr/local/sbin kopiert und prüft alle Eingaben selbst:
+dem Aufrufer (dem Dashboard-Dienst) wird nicht vertraut. Erlaubte Speicherorte, geschützte Pfade,
+der Dateibesitzer und die erlaubten Netze stehen in /etc/server-management/files.json (root-eigen)."""
+import fcntl
+import grp
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+CONFIG = Path("/etc/server-management/files.json")
+STATE = Path("/etc/server-management/shares.json")      # lesbar für alle, beschreibbar nur von diesem Helfer
+SMB_CONF = Path("/etc/samba/smb.conf")
+INCLUDE_FILE = Path("/etc/samba/server-management.conf")
+INCLUDE_LINE = f"include = {INCLUDE_FILE}"
+LOCK = "/run/lock/server-management-shares.lock"
+BIN = {"testparm": "/usr/bin/testparm", "smbpasswd": "/usr/bin/smbpasswd", "pdbedit": "/usr/bin/pdbedit",
+       "smbcontrol": "/usr/bin/smbcontrol", "systemctl": "/usr/bin/systemctl", "smbd": "/usr/sbin/smbd",
+       "ss": "/usr/bin/ss", "ufw": "/usr/sbin/ufw"}
+UFW_COMMENT = "Server Management SMB"
+
+NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+RESERVED = {"global", "homes", "printers", "print$", "ipc$", "admin$"}
+USER = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")
+BAD_TEXT = re.compile(r"[\x00-\x1f\x7f]")
+MAX_SHARES = 100
+PSEUDO = ("/proc", "/sys", "/dev", "/run")
+SYSTEM_DIRS = ("/etc", "/usr", "/boot", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/root", "/snap")
+# Namen, die in JEDER Freigabe für Netzwerkgeräte unsichtbar und gesperrt sind (Zugangsdaten und Dashboard-Code)
+SECRET_NAMES = (".ssh", ".gnupg", ".aws", ".kube", ".docker", ".password-store", ".netrc", ".vscode", ".vscode-server", ".vscode-cli",
+                ".code", ".mozilla", ".bash_history", ".python_history")
+MIN_UID, MAX_UID = 1000, 59999
+NO_LOGIN = ("nologin", "false")
+
+
+class ShareError(Exception):
+    pass
+
+
+def emit(value, code=0):
+    print(json.dumps(value, ensure_ascii=False))
+    return code
+
+
+def run(args, timeout=30, stdin=None):
+    try:
+        return subprocess.run(args, input=stdin, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError as e:
+        raise ShareError(f"Programm nicht gefunden: {args[0]}") from e
+    except subprocess.TimeoutExpired as e:
+        raise ShareError(f"Zeitüberschreitung bei: {args[0]}") from e
+
+
+def need_samba():
+    if not all(os.path.exists(BIN[k]) for k in ("testparm", "smbpasswd", "pdbedit", "smbd")):
+        raise ShareError("Samba ist nicht installiert (sudo apt install samba, danach sudo ./install.sh)")
+
+
+def load_config():
+    try:
+        cfg = json.loads(CONFIG.read_text())
+        if not all(isinstance(p, str) and os.path.isabs(p) for p in cfg["roots"] + cfg.get("exclude", [])):
+            raise ShareError("Konfiguration ungültig: Speicherorte müssen absolute Pfade sein")  # vor resolve(), das relative Pfade still ergänzt
+        roots = [str(Path(p).resolve()) for p in cfg["roots"]]
+        exclude = [str(Path(p).resolve()) for p in cfg.get("exclude", [])]
+        owner = str(cfg["owner"])
+        hosts = [str(h) for h in cfg["hosts_allow"]]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise ShareError(f"Konfiguration {CONFIG} fehlt oder ist ungültig (sudo ./install.sh ausführen)") from e
+    if not roots or not all(os.path.isabs(r) for r in roots + exclude):
+        raise ShareError("Konfiguration ungültig: Speicherorte müssen absolute Pfade sein")
+    if not USER.match(owner):
+        raise ShareError("Konfiguration ungültig: Besitzer")
+    if not hosts or not all(re.match(r"^[0-9a-fA-F:.]+(/\d{1,3})?$", h) for h in hosts):
+        raise ShareError("Konfiguration ungültig: erlaubte Netze")
+    try:
+        pw = pwd.getpwnam(owner)
+        group = grp.getgrgid(pw.pw_gid).gr_name
+    except KeyError as e:
+        raise ShareError(f"Besitzer {owner} existiert nicht") from e
+    return {"roots": roots, "exclude": exclude, "owner": owner, "group": group, "hosts": hosts}
+
+
+def load_state():
+    try:
+        data = json.loads(STATE.read_text())
+        return [s for s in data["shares"] if isinstance(s, dict)]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def atomic_write(path, text, mode):
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.chmod(tmp, mode)
+        os.chown(tmp, 0, 0)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+class Lock:
+    def __enter__(self):
+        self.f = open(LOCK, "a")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+
+    def __exit__(self, *a):
+        self.f.close()
+
+
+def inside(path, base):
+    return path == base or path.startswith(base.rstrip(os.sep) + os.sep)
+
+
+def check_path(raw, cfg, must_exist=True):
+    if not isinstance(raw, str) or not raw.startswith("/") or len(raw) > 4096 or BAD_TEXT.search(raw) or "%" in raw:
+        raise ShareError("Ungültiger Ordnerpfad")
+    real = os.path.realpath(raw)
+    if must_exist and not os.path.isdir(real):
+        raise ShareError("Der Ordner existiert nicht")
+    if any(inside(real, x) for x in PSEUDO):
+        raise ShareError("Systemverzeichnisse wie /proc, /sys, /dev und /run können nicht freigegeben werden")
+    for x in cfg["exclude"]:
+        if inside(real, x):
+            raise ShareError("Dieser Ordner gehört zum Dashboard selbst und kann nicht freigegeben werden")
+    return real
+
+
+def owner_home(cfg):
+    try:
+        return os.path.realpath(pwd.getpwnam(cfg["owner"]).pw_dir)
+    except KeyError:
+        return "/nonexistent"
+
+
+def is_sensitive(real, cfg):
+    return any(inside(real, x) for x in SYSTEM_DIRS) or inside(owner_home(cfg), real)
+
+
+def vetoes(real, cfg):
+    names = list(SECRET_NAMES)
+    for x in cfg["exclude"]:
+        if inside(x, real) and x != real and os.path.basename(x) not in names:
+            names.append(os.path.basename(x))
+    return [n for n in names if n and "/" not in n and not re.search(r"[*?\\]", n)]
+
+
+def smb_users():
+    need_samba()
+    p = run([BIN["pdbedit"], "-L"])
+    if p.returncode:
+        raise ShareError((p.stderr or p.stdout).strip()[-300:] or "pdbedit fehlgeschlagen")
+    return sorted({line.split(":", 1)[0] for line in p.stdout.splitlines() if ":" in line})
+
+
+def eligible_users():
+    out = []
+    for u in pwd.getpwall():
+        if MIN_UID <= u.pw_uid <= MAX_UID and USER.match(u.pw_name) and os.path.basename(u.pw_shell) not in NO_LOGIN:
+            out.append(u.pw_name)
+    return sorted(out)
+
+
+def clean_share(s, cfg, users, strict=True):
+    """strict=False (nur bei install.sh/setup): vorhandene Freigaben nur auf Sicherheitsregeln prüfen,
+    damit ein vorübergehend fehlender Ordner (z. B. nicht eingebundene Platte) die Freigabe nicht löscht."""
+    if not isinstance(s, dict):
+        raise ShareError("Ungültige Freigabe")
+    name = s.get("name")
+    if not isinstance(name, str) or not NAME.match(name) or name.lower() in RESERVED:
+        raise ShareError("Ungültiger Freigabename (Buchstaben, Ziffern, _ . -, max. 32 Zeichen)")
+    access = s.get("access")
+    if access not in ("guest", "users"):
+        raise ShareError("Ungültige Zugriffsart")
+    writable = s.get("writable") is True
+    comment = s.get("comment") or ""
+    if not isinstance(comment, str) or len(comment) > 80 or BAD_TEXT.search(comment) or "%" in comment:
+        raise ShareError("Ungültiger Kommentar")
+    members = s.get("users") or []
+    if access == "guest":
+        if writable:  # Samba prüft Gast-Zugriffe gegen den Gast-Benutzer, Schreiben würde nur in weltweit beschreibbaren Ordnern gehen
+            raise ShareError("Freigaben ohne Passwort sind nur lesbar. Zum Schreiben „Nur mit Anmeldung“ wählen.")
+        members = []
+    else:
+        if not isinstance(members, list) or not members or len(members) > 50:
+            raise ShareError("Bitte mindestens einen Freigabe-Benutzer wählen")
+        for m in members:
+            if not isinstance(m, str) or not USER.match(m):
+                raise ShareError("Ungültiger Benutzername")
+            if strict and m not in users:
+                raise ShareError(f"„{m}“ ist kein Freigabe-Benutzer (zuerst unter Freigaben anlegen)")
+        members = sorted(set(members))
+    real = check_path(s.get("path"), cfg, must_exist=strict)
+    if is_sensitive(real, cfg) and (access == "guest" or writable):
+        raise ShareError("Dieser Ordner enthält Systemdateien oder deinen Home-Ordner: nur mit Anmeldung und nur lesen möglich.")
+    return {"name": name, "path": real, "access": access, "writable": writable,
+            "users": members, "comment": comment.strip(), "created": s.get("created") or time.strftime("%Y-%m-%d %H:%M:%S"),
+            "by": str(s.get("by") or "")[:64]}
+
+
+def render(shares, cfg):
+    out = ["# Automatisch erzeugt von sm-share (Server Management) - nicht von Hand ändern", ""]
+    for s in sorted(shares, key=lambda x: x["name"].lower()):
+        out += [f"[{s['name']}]"]
+        if s["comment"]:
+            out.append(f"   comment = {s['comment']}")
+        out += [f"   path = {s['path']}",
+                "   browseable = yes",
+                f"   read only = {'no' if s['writable'] else 'yes'}",
+                f"   guest ok = {'yes' if s['access'] == 'guest' else 'no'}",
+                f"   force user = {cfg['owner']}",
+                f"   force group = {cfg['group']}",
+                "   create mask = 0664", "   force create mode = 0664",
+                "   directory mask = 0775", "   force directory mode = 0775",
+                "   wide links = no",
+                f"   veto files = /{'/'.join(vetoes(s['path'], cfg))}/",
+                f"   hosts allow = {' '.join(cfg['hosts'])}"]
+        if s["access"] == "users":
+            out.append(f"   valid users = {' '.join(s['users'])}")
+        out.append("")
+    return "\n".join(out)
+
+
+def ensure_include():
+    text = SMB_CONF.read_text()
+    if any(line.strip() == INCLUDE_LINE for line in text.splitlines()):
+        return
+    backup = SMB_CONF.with_name("smb.conf.server-management.bak")
+    if not backup.exists():
+        backup.write_text(text)
+    atomic_write(SMB_CONF, text.rstrip("\n") + f"\n\n# Server Management: Netzwerkfreigaben\n{INCLUDE_LINE}\n", 0o644)
+
+
+def validate_conf(candidate):
+    with tempfile.TemporaryDirectory() as d:
+        part = Path(d, "shares.conf")
+        part.write_text(candidate)
+        main = SMB_CONF.read_text()
+        lines = [f"include = {part}" if l.strip() == INCLUDE_LINE else l for l in main.splitlines()]
+        if not any(l.strip() == f"include = {part}" for l in lines):
+            lines += ["", f"include = {part}"]
+        Path(d, "smb.conf").write_text("\n".join(lines) + "\n")
+        p = run([BIN["testparm"], "-s", str(Path(d, "smb.conf"))])
+        if p.returncode:
+            raise ShareError("Samba lehnt die Konfiguration ab: " + (p.stderr or p.stdout).strip()[-400:])
+
+
+def reload_samba(start):
+    if run([BIN["systemctl"], "is-active", "--quiet", "smbd"]).returncode == 0:
+        run([BIN["smbcontrol"], "all", "reload-config"])
+    elif start:
+        p = run([BIN["systemctl"], "enable", "--now", "smbd"], timeout=60)
+        if p.returncode:
+            raise ShareError("Samba-Dienst konnte nicht gestartet werden: " + (p.stderr or p.stdout).strip()[-300:])
+
+
+def apply(shares, cfg):
+    candidate = render(shares, cfg)
+    validate_conf(candidate)
+    ensure_include()
+    atomic_write(INCLUDE_FILE, candidate, 0o644)
+    atomic_write(STATE, json.dumps({"shares": shares}, ensure_ascii=False, indent=1) + "\n", 0o644)
+    reload_samba(start=bool(shares))
+
+
+def ufw_state():
+    if not os.path.exists(BIN["ufw"]):
+        return {"installed": False, "active": False, "allows": None}
+    try:
+        out = run([BIN["ufw"], "status"]).stdout
+    except ShareError:
+        return {"installed": True, "active": False, "allows": None}
+    active = "Status: active" in out
+    allows = any(re.search(r"\b445\b|Samba", l) and "ALLOW" in l for l in out.splitlines())
+    return {"installed": True, "active": active, "allows": allows if active else None}
+
+
+def cmd_firewall():
+    cfg = load_config()
+    st = ufw_state()
+    if not st["installed"] or not st["active"]:
+        return {"message": "Keine aktive ufw-Firewall gefunden, es ist nichts zu öffnen"}
+    opened = []
+    for net in cfg["hosts"]:
+        if net.startswith("127."):
+            continue
+        p = run([BIN["ufw"], "allow", "from", net, "to", "any", "port", "445", "proto", "tcp", "comment", UFW_COMMENT])
+        if p.returncode:
+            raise ShareError("ufw konnte die Regel nicht anlegen: " + (p.stderr or p.stdout).strip()[-200:])
+        opened.append(net)
+    return {"message": "Port 445 geöffnet für " + ", ".join(opened)}
+
+
+def cmd_status():
+    cfg = load_config()
+    installed = all(os.path.exists(BIN[k]) for k in ("testparm", "smbpasswd", "pdbedit", "smbd"))
+    out = {"installed": installed, "owner": cfg["owner"], "hosts_allow": cfg["hosts"], "eligible": eligible_users(),
+           "users": [], "active": False, "version": "", "map_to_guest": "", "include": False, "port445": False, "ufw": ufw_state()}
+    try:
+        out["port445"] = bool(run([BIN["ss"], "-ltnH", "sport = :445"]).stdout.strip())
+    except ShareError:
+        pass
+    if not installed:
+        return out
+    out["active"] = run([BIN["systemctl"], "is-active", "--quiet", "smbd"]).returncode == 0
+    out["version"] = (run([BIN["smbd"], "-V"]).stdout or "").strip().replace("Version ", "")
+    out["include"] = SMB_CONF.exists() and any(l.strip() == INCLUDE_LINE for l in SMB_CONF.read_text().splitlines())
+    p = run([BIN["testparm"], "-s", "--parameter-name=map to guest"])
+    out["map_to_guest"] = (p.stdout or "").strip().splitlines()[-1] if p.returncode == 0 and p.stdout.strip() else ""
+    try:
+        out["users"] = smb_users()
+    except ShareError:
+        pass
+    return out
+
+
+def cmd_set():
+    need_samba()
+    try:
+        raw = json.loads(sys.stdin.read(65536))
+    except ValueError as e:
+        raise ShareError("Ungültige Eingabe") from e
+    cfg = load_config()
+    with Lock():
+        users = smb_users()
+        shares = load_state()
+        if isinstance(raw, dict):
+            old = next((s for s in shares if s.get("name") == raw.get("name")), None)
+            if old:
+                raw = {**raw, "created": old.get("created"), "by": old.get("by")}
+        new = clean_share(raw, cfg, users)
+        rest = [s for s in shares if s.get("name") != new["name"]]
+        if len(rest) >= MAX_SHARES:
+            raise ShareError("Zu viele Freigaben")
+        for s in rest:
+            if s.get("path") == new["path"]:
+                raise ShareError(f"Dieser Ordner ist bereits als „{s['name']}“ freigegeben")
+            if inside(new["path"], s.get("path", "\0")) or inside(s.get("path", "\0"), new["path"]):
+                raise ShareError(f"Der Ordner überschneidet sich mit der Freigabe „{s['name']}“")
+        apply(rest + [new], cfg)
+    return {"message": f"Freigabe „{new['name']}“ gespeichert", "share": new}
+
+
+def cmd_remove(name):
+    if not NAME.match(name):
+        raise ShareError("Ungültiger Freigabename")
+    cfg = load_config()
+    with Lock():
+        shares = load_state()
+        rest = [s for s in shares if s.get("name") != name]
+        if len(rest) == len(shares):
+            raise ShareError("Freigabe nicht gefunden")
+        need_samba()
+        apply(rest, cfg)
+    return {"message": f"Freigabe „{name}“ entfernt"}
+
+
+def check_user(name):
+    if not USER.match(name):
+        raise ShareError("Ungültiger Benutzername")
+    try:
+        u = pwd.getpwnam(name)
+    except KeyError as e:
+        raise ShareError("Dieses Konto existiert auf dem Server nicht") from e
+    if not (MIN_UID <= u.pw_uid <= MAX_UID) or os.path.basename(u.pw_shell) in NO_LOGIN:
+        raise ShareError("Für dieses Konto sind keine Freigabe-Zugänge erlaubt")
+
+
+def cmd_user_set(name):
+    need_samba()
+    check_user(name)
+    pw = sys.stdin.read(1024)
+    pw = pw[:-1] if pw.endswith("\n") else pw
+    if not 10 <= len(pw) <= 128 or BAD_TEXT.search(pw):
+        raise ShareError("Das Passwort muss 10 bis 128 Zeichen lang sein")
+    with Lock():
+        p = run([BIN["smbpasswd"], "-a", "-s", name], stdin=f"{pw}\n{pw}\n")
+        if p.returncode:
+            raise ShareError("Passwort konnte nicht gesetzt werden: " + (p.stderr or p.stdout).strip()[-200:])
+        run([BIN["smbpasswd"], "-e", name])
+    return {"message": f"Freigabe-Passwort für {name} gesetzt"}
+
+
+def cmd_user_del(name):
+    need_samba()
+    if not USER.match(name):
+        raise ShareError("Ungültiger Benutzername")
+    with Lock():
+        if name not in smb_users():
+            raise ShareError("Freigabe-Benutzer nicht gefunden")
+        used = [s["name"] for s in load_state() if name in s.get("users", [])]
+        if used:
+            raise ShareError("Der Benutzer wird noch von diesen Freigaben verwendet: " + ", ".join(used))
+        p = run([BIN["smbpasswd"], "-x", name])
+        if p.returncode:
+            raise ShareError("Benutzer konnte nicht entfernt werden: " + (p.stderr or p.stdout).strip()[-200:])
+    return {"message": f"Freigabe-Benutzer {name} entfernt"}
+
+
+def cmd_setup():
+    cfg = load_config()
+    if not os.path.exists(BIN["smbd"]):
+        return {"message": "Samba nicht installiert, Freigaben bleiben nicht verfügbar"}
+    os.makedirs(STATE.parent, exist_ok=True)
+    with Lock():
+        users = smb_users()
+        shares = []
+        for s in load_state():
+            try:
+                shares.append(clean_share(s, cfg, users, strict=False))
+            except ShareError as e:
+                print(f"Freigabe „{s.get('name')}“ übersprungen: {e}", file=sys.stderr)
+        apply(shares, cfg)
+        run([BIN["systemctl"], "enable", "--now", "smbd"], timeout=60)
+    return {"message": f"Samba eingerichtet, {len(shares)} Freigabe(n) aktiv"}
+
+
+def main(argv):
+    if os.geteuid() != 0:
+        return emit({"error": "Muss als root laufen (per sudo)"}, 1)
+    try:
+        if argv == ["status"]:
+            return emit(cmd_status())
+        if argv == ["set"]:
+            return emit(cmd_set())
+        if argv == ["setup"]:
+            return emit(cmd_setup())
+        if argv == ["firewall"]:
+            return emit(cmd_firewall())
+        if len(argv) == 2 and argv[0] == "remove":
+            return emit(cmd_remove(argv[1]))
+        if len(argv) == 2 and argv[0] == "user-set":
+            return emit(cmd_user_set(argv[1]))
+        if len(argv) == 2 and argv[0] == "user-del":
+            return emit(cmd_user_del(argv[1]))
+        return emit({"error": "Ungültiger Aufruf"}, 2)
+    except ShareError as e:
+        return emit({"error": str(e)}, 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

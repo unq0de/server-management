@@ -1,0 +1,32 @@
+#!/usr/bin/python3 -I
+"""Privilegierter Helfer (per sudo als root): Neustart/Herunterfahren ausloesen, planen oder abbrechen.
+   sm-power reboot|poweroff <now|+MINUTEN|HH:MM> <benutzer>     sm-power cancel
+Wird von install.sh root-eigen nach /usr/local/sbin kopiert und prueft alle Argumente selbst."""
+import os, re, sys
+
+WHEN = re.compile(r"^(now|\+[1-9]\d{0,3}|([01]\d|2[0-3]):[0-5]\d)$")
+BY = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+LABEL = {"reboot": ("-r", "Neustart"), "poweroff": ("-P", "Herunterfahren")}
+
+
+def build(argv):
+    if argv == ["cancel"]:
+        return ["shutdown", "-c"], None
+    if len(argv) == 3 and argv[0] in LABEL and WHEN.match(argv[1]) and BY.match(argv[2]):
+        flag, text = LABEL[argv[0]]
+        return ["shutdown", flag, argv[1], f"Server Management: {text} ausgelöst von {argv[2]}"], None
+    return None, "Aufruf: sm-power reboot|poweroff <now|+MINUTEN|HH:MM> <benutzer> | sm-power cancel"
+
+
+def main():
+    args, err = build(sys.argv[1:])
+    if err:
+        sys.exit(err)
+    path = next((p for p in ("/usr/sbin/shutdown", "/sbin/shutdown") if os.path.exists(p)), None)
+    if not path:
+        sys.exit("shutdown nicht gefunden")
+    os.execv(path, args)  # argv[0] = "shutdown" -> systemctl im Kompatibilitaetsmodus
+
+
+if __name__ == "__main__":
+    main()

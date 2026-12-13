@@ -1,0 +1,16 @@
+{
+  "name": "server-management-toaster",
+  "private": true,
+  "description": "Baut React + Sonner zu frontend/vendor/sonner.js (Toast-Benachrichtigungen fürs Dashboard).",
+  "scripts": {
+    "build": "esbuild entry.jsx --bundle --format=iife --minify --target=es2020 --jsx=automatic --define:process.env.NODE_ENV='\"production\"' --legal-comments=none --outfile=../frontend/vendor/sonner.js"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "sonner": "2.0.8"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

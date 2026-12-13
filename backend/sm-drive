@@ -1,0 +1,310 @@
+#!/usr/bin/python3 -I
+"""Privilegierter Helfer (per sudo als root): USB-Laufwerke für den Dateibrowser einbinden und sicher auswerfen.
+
+  sm-drive list            angeschlossene USB-Laufwerke als JSON
+  sm-drive mount <name>    Laufwerk unter /media/usb/<Name> einbinden (z. B. sdg oder sdg1)
+  sm-drive eject <name>    aushängen und das Gerät abschalten, damit es gefahrlos abgezogen werden kann
+  sm-drive forget <name>   ausgeworfenes Laufwerk aus der Liste nehmen
+
+Ausgeworfene (abgeschaltete) Laufwerke bleiben bis zum Abziehen bzw. Neustart in der Liste (gemerkt in STATE).
+„mount“ schaltet so ein Laufwerk über den USB-Port wieder ein und bindet es dann ein.
+
+Wird von install.sh root-eigen nach /usr/local/sbin kopiert und prüft alle Eingaben selbst: dem Aufrufer
+(dem Dashboard-Dienst) wird nicht vertraut. Eingebunden wird nur, was lsblk als USB-Laufwerk mit einem
+bekannten Dateisystem meldet, und immer mit nosuid,nodev,noexec."""
+import fcntl
+import grp
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CONFIG = Path("/etc/server-management/files.json")
+BASE = "/media/usb"
+SVC_USER = "dashboard"
+LOCK = "/run/lock/server-management-drives.lock"
+STATE = Path("/run/server-management/ejected-drives.json")
+USBDEV = re.compile(r"^\d+-\d+(\.\d+)*$")
+PORT = re.compile(r"^/sys/devices/.+/(usb\d+|\d+-\d+(\.\d+)*)-port\d+$")
+BIN = {"lsblk": "/usr/bin/lsblk", "mount": "/usr/bin/mount", "umount": "/usr/bin/umount", "sync": "/usr/bin/sync",
+       "udisksctl": "/usr/bin/udisksctl"}
+NAME = re.compile(r"^sd[a-z]{1,3}[0-9]{0,3}$")
+# Dateisysteme, die eingebunden werden; bei FAT/exFAT/NTFS gibt es keine Unix-Rechte, Besitz kommt aus den Optionen
+FOREIGN = {"vfat", "exfat", "ntfs"}
+NATIVE = {"ext2", "ext3", "ext4", "btrfs", "xfs"}
+
+
+class DriveError(Exception):
+    pass
+
+
+def emit(obj, code=0):
+    print(json.dumps(obj, ensure_ascii=False))
+    return code
+
+
+def run(cmd, timeout=60):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        raise DriveError("Die Systemaktion hat zu lange gedauert") from e
+
+
+def owner():
+    try:
+        name = json.loads(CONFIG.read_text())["owner"]
+        return pwd.getpwnam(name)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise DriveError(f"Konfiguration {CONFIG} ist ungültig (sudo ./install.sh ausführen)") from e
+
+
+def mounts():
+    out = {}
+    for line in Path("/proc/self/mounts").read_text().splitlines():
+        dev, mp, _fs, opts = line.split()[:4]
+        mp = mp.encode().decode("unicode_escape")  # Leerzeichen stehen als \040 in der Datei
+        out.setdefault(dev, (mp, "ro" in opts.split(",")))
+    return out
+
+
+def managed(mp):
+    return bool(mp) and mp.startswith(BASE + "/")
+
+
+def drives():
+    p = run([BIN["lsblk"], "-J", "-b", "-o", "NAME,PATH,PKNAME,TYPE,TRAN,SIZE,FSTYPE,LABEL,UUID,VENDOR,MODEL"], timeout=20)
+    if p.returncode:
+        raise DriveError(p.stderr.strip() or "lsblk fehlgeschlagen")
+    mnt, out = mounts(), []
+    for disk in json.loads(p.stdout).get("blockdevices", []):
+        if disk.get("type") != "disk" or disk.get("tran") != "usb" or not disk.get("size"):
+            continue
+        model = " ".join(x.strip() for x in (disk.get("vendor"), disk.get("model")) if x and x.strip())
+        parts = [c for c in disk.get("children") or [] if c.get("type") == "part"] or [disk]
+        for d in parts:
+            if not d.get("fstype") or not d.get("size"):
+                continue
+            mp, ro = mnt.get(d["path"], (None, False))
+            item = {"name": d["name"], "disk": disk["name"], "label": d.get("label") or "", "uuid": d.get("uuid") or "",
+                    "fstype": d["fstype"], "size": d["size"], "model": model, "mountpoint": mp, "readonly": ro,
+                    "managed": managed(mp), "supported": d["fstype"] in FOREIGN | NATIVE}
+            if mp:
+                try:
+                    st = os.statvfs(mp)
+                    item.update(total=st.f_blocks * st.f_frsize, free=st.f_bavail * st.f_frsize)
+                except OSError:
+                    pass
+            out.append(item)
+    return out
+
+
+def find(name):
+    if not isinstance(name, str) or not NAME.match(name):
+        raise DriveError("Ungültiger Laufwerksname")
+    d = next((x for x in drives() if x["name"] == name), None)
+    if not d:
+        raise DriveError("Laufwerk nicht gefunden (abgezogen?)")
+    return d
+
+
+def load_ejected():
+    try:
+        data = json.loads(STATE.read_text())
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def save_ejected(items):
+    STATE.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(items, ensure_ascii=False))
+    os.replace(tmp, STATE)
+
+
+def usb_port(disk):
+    path = os.path.realpath(f"/sys/block/{disk}")
+    usbdev = next((x for x in reversed(path.split("/")) if USBDEV.match(x)), None)
+    if not usbdev:
+        return None, None
+    port = os.path.realpath(f"/sys/bus/usb/devices/{usbdev}/port")
+    return (usbdev, port) if PORT.match(port) else (None, None)
+
+
+def ejected_live(live):
+    items, keep = load_ejected(), []
+    if not items:
+        return []
+    names = {x["name"] for x in live}
+    uuids = {x["uuid"] for x in live if x["uuid"]}
+    ports = {usb_port(d)[0] for d in {x["disk"] for x in live}}
+    for e in items:
+        if e.get("usbdev") in ports or (e["uuid"] and e["uuid"] in uuids):
+            continue
+        keep.append(e)
+    if keep != items:
+        save_ejected(keep)
+    return [e for e in keep if e["name"] not in names]
+
+
+def listing():
+    live = drives()
+    out = live + [{k: v for k, v in e.items() if k not in ("usbdev", "port")} | {"mountpoint": None, "readonly": False,
+                  "managed": False, "supported": True, "ejected": True} for e in ejected_live(live)]
+    return out
+
+
+def power_on(e):
+    if not PORT.match(e.get("port", "")) or not os.path.exists(e["port"] + "/disable"):
+        raise DriveError("USB-Port nicht gefunden. Bitte das Laufwerk abziehen und neu einstecken.")
+    try:
+        for v in ("1", "0"):
+            with open(e["port"] + "/disable", "w") as f:
+                f.write(v)
+            time.sleep(1)
+    except OSError as err:
+        raise DriveError("USB-Port ließ sich nicht einschalten. Bitte das Laufwerk abziehen und neu einstecken.") from err
+    for _ in range(40):
+        time.sleep(0.5)
+        d = next((x for x in drives() if (e["uuid"] and x["uuid"] == e["uuid"]) or
+                  (not e["uuid"] and x["label"] == e["label"] and x["size"] == e["size"])), None)
+        if d:
+            return d
+    raise DriveError("Das Laufwerk meldet sich nicht. Bitte abziehen und neu einstecken.")
+
+
+def do_forget(name):
+    items = load_ejected()
+    save_ejected([e for e in items if e["name"] != name])
+    return {"message": "Aus der Liste entfernt"}
+
+
+def cleanup():
+    try:
+        for e in os.scandir(BASE):
+            if e.is_dir(follow_symlinks=False) and not os.path.ismount(e.path):
+                try:
+                    os.rmdir(e.path)
+                except OSError:
+                    pass
+    except FileNotFoundError:
+        pass
+
+
+def target_dir(d):
+    base = re.sub(r"[^A-Za-z0-9 _.+-]", "_", d["label"]).strip(" ._")[:40] or d["uuid"][:16] or d["name"]
+    os.makedirs(BASE, mode=0o755, exist_ok=True)
+    for i in range(1, 100):
+        p = os.path.join(BASE, base if i == 1 else f"{base}-{i}")
+        try:
+            os.mkdir(p, 0o755)
+            return p
+        except FileExistsError:
+            continue
+    raise DriveError("Kein freier Ordnername unter /media/usb")
+
+
+def do_mount(name):
+    if not isinstance(name, str) or not NAME.match(name):
+        raise DriveError("Ungültiger Laufwerksname")
+    live = drives()
+    d = next((x for x in live if x["name"] == name), None)
+    if not d:
+        e = next((x for x in ejected_live(live) if x["name"] == name), None)
+        if not e:
+            raise DriveError("Laufwerk nicht gefunden (abgezogen?)")
+        save_ejected([x for x in load_ejected() if x["usbdev"] != e["usbdev"]])
+        d = power_on(e)
+    if d["mountpoint"]:
+        if d["managed"]:
+            return {"message": "Laufwerk ist bereits eingebunden", "mountpoint": d["mountpoint"], "readonly": d["readonly"]}
+        raise DriveError("Das Laufwerk wird bereits vom System verwendet")
+    if not d["supported"]:
+        raise DriveError(f"Dateisystem „{d['fstype']}“ wird nicht unterstützt")
+    o = owner()
+    gid = grp.getgrnam(SVC_USER).gr_gid
+    base = "nosuid,nodev,noexec"
+    fstype = d["fstype"]
+    if fstype == "vfat":
+        opts = f"{base},uid={o.pw_uid},gid={gid},umask=002,utf8,shortname=mixed"
+    elif fstype == "exfat":
+        opts = f"{base},uid={o.pw_uid},gid={gid},umask=002"
+    elif fstype == "ntfs":
+        fstype, opts = "ntfs-3g", f"{base},uid={o.pw_uid},gid={gid},umask=002,windows_names"
+    else:
+        opts = base
+    mp = target_dir(d)
+    dev = f"/dev/{d['name']}"
+    p = run([BIN["mount"], "-t", fstype, "-o", opts, dev, mp])
+    readonly, note = False, ""
+    if p.returncode and d["fstype"] == "ntfs":
+        # Windows hat das Laufwerk nicht sauber getrennt (Schnellstart/Ruhezustand): nur lesend einbinden
+        p2 = run([BIN["mount"], "-t", fstype, "-o", opts + ",ro", dev, mp])
+        if p2.returncode == 0:
+            p, readonly, note = p2, True, "Nur lesend eingebunden: Windows hat das Laufwerk nicht sauber getrennt. Unter Windows „Herunterfahren“ (nicht Ruhezustand) wählen und es dort sicher entfernen."
+    if p.returncode:
+        try:
+            os.rmdir(mp)
+        except OSError:
+            pass
+        raise DriveError(("Einbinden fehlgeschlagen: " + (p.stderr or p.stdout).strip())[:400])
+    readonly = mounts().get(dev, (mp, readonly))[1]
+    return {"message": note or "Laufwerk eingebunden", "mountpoint": mp, "readonly": readonly}
+
+
+def do_eject(name):
+    d = find(name)
+    mp = d["mountpoint"]
+    if mp and not d["managed"]:
+        raise DriveError("Das Laufwerk wird vom System verwendet und kann hier nicht ausgeworfen werden")
+    run([BIN["sync"]], timeout=300)
+    if mp:
+        p = run([BIN["umount"], mp], timeout=120)
+        if p.returncode:
+            if "busy" in (p.stderr + p.stdout).lower():
+                raise DriveError("Das Laufwerk wird gerade noch benutzt (offene Datei, laufende Übertragung oder Terminal in diesem Ordner)")
+            raise DriveError(("Aushängen fehlgeschlagen: " + (p.stderr or p.stdout).strip())[:400])
+        try:
+            os.rmdir(mp)
+        except OSError:
+            pass
+    # Erst abschalten, wenn keine Partition dieses Laufwerks mehr eingehängt ist
+    if any(x["disk"] == d["disk"] and x["mountpoint"] for x in drives()):
+        return {"message": "Ausgehängt; eine andere Partition dieses Laufwerks ist noch eingebunden", "powered_off": False}
+    usbdev, port = usb_port(d["disk"])
+    parts = [x for x in drives() if x["disk"] == d["disk"]]
+    p = run([BIN["udisksctl"], "power-off", "-b", f"/dev/{d['disk']}", "--no-user-interaction"], timeout=60)
+    if p.returncode == 0 and usbdev:
+        keep = [x for x in load_ejected() if x["usbdev"] != usbdev]
+        keep += [{k: x[k] for k in ("name", "disk", "label", "uuid", "fstype", "size", "model")} | {"usbdev": usbdev, "port": port}
+                 for x in parts]
+        save_ejected(keep)
+    return {"message": "Laufwerk kann jetzt abgezogen werden", "powered_off": p.returncode == 0}
+
+
+def main(argv):
+    try:
+        with open(LOCK, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if argv == ["list"]:
+                cleanup()
+                return emit({"drives": listing(), "base": BASE})
+            if len(argv) == 2 and argv[0] == "mount":
+                return emit(do_mount(argv[1]))
+            if len(argv) == 2 and argv[0] == "eject":
+                return emit(do_eject(argv[1]))
+            if len(argv) == 2 and argv[0] == "forget":
+                return emit(do_forget(argv[1]))
+            return emit({"error": "Ungültiger Aufruf"}, 2)
+    except DriveError as e:
+        return emit({"error": str(e)}, 1)
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0:
+        sys.exit(emit({"error": "Muss als root laufen (per sudo)"}, 1))
+    sys.exit(main(sys.argv[1:]))

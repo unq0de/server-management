@@ -1,0 +1,18 @@
+[Unit]
+Description=VS Code Tunnel for @OWNER@
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@OWNER@
+Group=@GROUP@
+WorkingDirectory=@HOME@
+Environment=HOME=@HOME@
+Environment=VSCODE_CLI_DATA_DIR=@HOME@/.vscode/cli
+ExecStart=@CODE@ tunnel --accept-server-license-terms --no-sleep
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,39 @@
+#!/usr/bin/python3 -I
+"""Privilegierter Helfer, per sudo als root aufgerufen: sm-systemctl <start|stop|restart|enable|disable> <name>.service
+Wird von install.sh root-eigen nach /usr/local/sbin kopiert und prueft alles selbst (dem Aufrufer wird nicht vertraut)."""
+import os, re, subprocess, sys
+
+SYSTEMCTL = "/usr/bin/systemctl"
+UNIT = re.compile(r"^[A-Za-z0-9_@][A-Za-z0-9_.@-]*\.service$")
+# Nie anfassen (muss mit PROTECTED in backend/app/services_routes.py uebereinstimmen)
+DENY = re.compile(r"^(server-management|systemd-.*|dbus.*|user@.*|user-runtime-dir@.*|(serial-)?getty.*|polkit.*)\.service$")
+NO_STOP = re.compile(r"^(ssh|sshd)\.service$")  # Aussperr-Schutz: kein stop/disable
+
+
+def validate(action, unit):
+    if action not in ("start", "stop", "restart", "enable", "disable"):
+        return "Ungültige Aktion"
+    if not UNIT.match(unit) or len(unit) > 120:
+        return "Ungültiger Service-Name"
+    if DENY.match(unit):
+        return "Geschützter Systemdienst"
+    if action in ("stop", "disable") and NO_STOP.match(unit):
+        return "Dieser Dienst darf nicht gestoppt oder deaktiviert werden (Aussperr-Schutz)"
+    return None
+
+
+def main():
+    if len(sys.argv) != 3:
+        sys.exit("Aufruf: sm-systemctl <start|stop|restart> <name>.service")
+    action, unit = sys.argv[1:]
+    err = validate(action, unit)
+    if err:
+        sys.exit(err)
+    load = subprocess.run([SYSTEMCTL, "show", unit, "-p", "LoadState", "--value"], capture_output=True, text=True).stdout.strip()
+    if load != "loaded":
+        sys.exit("Service nicht gefunden")
+    os.execv(SYSTEMCTL, ["systemctl", action, "--no-ask-password", "--", unit])
+
+
+if __name__ == "__main__":
+    main()

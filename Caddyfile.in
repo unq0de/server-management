@@ -1,0 +1,50 @@
+{
+	default_sni @IP@
+	grace_period 5s
+}
+
+(dashboard) {
+	encode zstd gzip
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+	}
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8000 {
+			flush_interval -1
+		}
+	}
+	handle /s/* {
+		reverse_proxy 127.0.0.1:8000 {
+			flush_interval -1
+		}
+	}
+	handle /ws/* {
+		reverse_proxy 127.0.0.1:8000
+	}
+	handle {
+		root * /srv
+		header Cache-Control "no-cache"   # always revalidate via ETag: new icons/scripts appear immediately
+		file_server
+	}
+}
+
+@IP@ {
+	tls internal
+	import dashboard
+}
+
+# Unencrypted ONLY for downloading the certificate (public, not a secret). Everything else -> HTTPS.
+http://@IP@ {
+	handle /ca.crt {
+		root * /data/caddy/pki/authorities/local
+		rewrite * /root.crt
+		header Content-Type application/x-x509-ca-cert
+		header Content-Disposition "attachment; filename=server-management-ca.crt"
+		file_server
+	}
+	handle {
+		redir https://{host}{uri}
+	}
+}

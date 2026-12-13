@@ -1,0 +1,40 @@
+# Generated on each server by install.sh: address, certificate, environment
+/Caddyfile
+/caddy-root.crt
+venv/
+.venv/
+
+# Secrets and keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+
+# Data, logs, backups
+*.db
+*.db-*
+*.sqlite*
+*.log
+*.bak
+*.old
+*.orig
+*~
+*.swp
+
+# Build and caches
+__pycache__/
+*.pyc
+.pytest_cache/
+node_modules/
+
+# Editors, tools, systems
+.idea/
+.vscode/
+.claude/
+.DS_Store

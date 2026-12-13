@@ -1,0 +1,1009 @@
+#!/usr/bin/python3 -I
+"""Narrow privileged helper for VM, VS Code Tunnel, and APT administration."""
+import fcntl
+import json
+import os
+import pwd
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+CONFIG = Path("/etc/server-management/config.json")
+UNIT = "server-management-code-tunnel.service"
+DOMAIN = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,126}$")
+PACKAGE = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,127}$")
+SEARCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+ _:-]{0,79}$")
+OUTPUT_LIMIT = 30000
+
+
+class AdminError(Exception):
+    pass
+
+
+def emit(value, code=0):
+    print(json.dumps(value, ensure_ascii=False))
+    return code
+
+
+def run(args, timeout=30, env=None):
+    try:
+        p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             env=env, start_new_session=True)
+    except FileNotFoundError as e:
+        raise AdminError(f"Programm nicht gefunden: {args[0]}") from e
+    try:
+        stdout, stderr = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.communicate()
+        raise AdminError(f"Zeitüberschreitung bei: {args[0]}") from e
+    return subprocess.CompletedProcess(args, p.returncode, stdout, stderr)
+
+
+def output(p):
+    text = p.stdout or ""
+    if p.returncode and p.stderr:
+        text += ("\n" if text else "") + p.stderr
+    elif not text:
+        text = p.stderr or ""
+    return text.strip()[-OUTPUT_LIMIT:]
+
+
+def require_ok(p):
+    if p.returncode:
+        raise AdminError(output(p) or f"Befehl fehlgeschlagen (Exit-Code {p.returncode})")
+    return output(p)
+
+
+def virsh(*args, timeout=30):
+    return run(["/usr/bin/virsh", *args], timeout=timeout)
+
+
+def domain_list():
+    names = require_ok(virsh("list", "--all", "--name", timeout=20)).splitlines()
+    domains = []
+    for name in names:
+        name = name.strip()
+        if not name:
+            continue
+        if not DOMAIN.fullmatch(name):
+            raise AdminError(f"VM-Name kann nicht sicher verwaltet werden: {name[:120]}")
+        state = require_ok(virsh("domstate", "--domain", name, timeout=15))
+        info = require_ok(virsh("dominfo", "--domain", name, timeout=15))
+        auto = next((line.split(":", 1)[1].strip() for line in info.splitlines()
+                     if line.startswith("Autostart:")), "no")
+        val = lambda key: next((line.split(":", 1)[1].strip() for line in info.splitlines() if line.startswith(key)), "")
+        mem = re.match(r"(\d+)", val("Max memory:"))
+        domains.append({"name": name, "state": state, "autostart": auto == "enable",
+                        "cpus": int(val("CPU(s):") or 0), "memory_mb": int(mem.group(1)) // 1024 if mem else 0})
+    return domains
+
+
+def vm_action(action, name):
+    if not DOMAIN.fullmatch(name):
+        raise AdminError("Ungültiger VM-Name")
+    commands = {
+        "start": ["start", name],
+        "shutdown": ["shutdown", "--domain", name],
+        "reboot": ["reboot", "--domain", name],
+        "destroy": ["destroy", "--domain", name],
+        "autostart-on": ["autostart", "--domain", name],
+        "autostart-off": ["autostart", "--disable", "--domain", name],
+    }
+    if action not in commands:
+        raise AdminError("Ungültige VM-Aktion")
+    return require_ok(virsh(*commands[action], timeout=60))
+
+
+def vm_display(name):
+    if not DOMAIN.fullmatch(name):
+        raise AdminError("Ungültiger VM-Name")
+    state = require_ok(virsh("domstate", "--domain", name, timeout=15)).strip()
+    if state != "running":
+        raise AdminError("Die VM läuft nicht")
+    url = require_ok(virsh("domdisplay", "--type", "vnc", "--domain", name, timeout=15)).strip()
+    m = re.fullmatch(r"vnc://(127\.0\.0\.1|localhost):(\d{1,4})", url)
+    if not m:
+        raise AdminError("Die VM hat keine lokale VNC-Konsole")
+    return {"port": 5900 + int(m.group(2))}
+
+
+IMAGES = Path("/var/lib/libvirt/images")
+ISO_DIR = Path("/var/lib/libvirt/iso")        # hochgeladene/heruntergeladene ISO-Dateien (Dashboard-Dienst darf schreiben)
+ISO_DIRS = (ISO_DIR, IMAGES)
+SNAPSHOT = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
+TARGET = re.compile(r"^(sd|vd|hd)[a-z]{1,2}$")
+OVMF = ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/ovmf/OVMF.fd", "/usr/share/qemu/OVMF.fd")
+
+
+def vm_name(name):
+    if not DOMAIN.fullmatch(name or ""):
+        raise AdminError("Ungültiger VM-Name")
+    return name
+
+
+def virsh_text(*args, timeout=30):
+    p = virsh(*args, timeout=timeout)
+    if p.returncode:
+        raise AdminError(output(p) or "virsh fehlgeschlagen")
+    return p.stdout
+
+
+def dom_exists(name):
+    return virsh("dominfo", "--domain", name, timeout=15).returncode == 0
+
+
+def dom_state(name):
+    return require_ok(virsh("domstate", "--domain", name, timeout=15)).strip()
+
+
+def require_off(name):
+    if dom_state(name) != "shut off":
+        raise AdminError("Die VM muss dafür ausgeschaltet sein")
+
+
+def dom_xml(name, inactive=True):
+    return ET.fromstring(virsh_text("dumpxml", "--domain", name, *(["--inactive"] if inactive else []), timeout=20))
+
+
+def all_domains():
+    return [n.strip() for n in virsh_text("list", "--all", "--name", timeout=20).splitlines() if n.strip()]
+
+
+def disk_entries(root):
+    out = []
+    for d in root.findall("./devices/disk"):
+        src, tgt, drv = d.find("source"), d.find("target"), d.find("driver")
+        out.append({"device": d.get("device", "disk"), "target": tgt.get("dev") if tgt is not None else "",
+                    "bus": tgt.get("bus", "") if tgt is not None else "",
+                    "path": (src.get("file") or src.get("dev") or "") if src is not None else "",
+                    "format": drv.get("type", "") if drv is not None else ""})
+    return out
+
+
+def image_size(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None, None
+    p = run(["/usr/bin/qemu-img", "info", "-U", "--output=json", path], timeout=20)
+    try:
+        return int(json.loads(p.stdout)["virtual-size"]), st.st_blocks * 512
+    except (ValueError, KeyError, TypeError):
+        return st.st_size, st.st_blocks * 512
+
+
+def cdrom_users():
+    users = {}
+    for n in all_domains():
+        try:
+            for d in disk_entries(dom_xml(n)):
+                if d["device"] == "cdrom" and d["path"]:
+                    users.setdefault(os.path.realpath(d["path"]), []).append(n)
+        except (AdminError, ET.ParseError):
+            continue
+    return users
+
+
+def iso_list():
+    users = cdrom_users()
+    out, seen = [], set()
+    for base in ISO_DIRS:
+        try:
+            entries = sorted(os.scandir(base), key=lambda e: e.name.lower())
+        except OSError:
+            continue
+        for e in entries:
+            if not e.name.lower().endswith(".iso") or e.name.startswith(".") or not e.is_file(follow_symlinks=False):
+                continue
+            path = os.path.realpath(e.path)
+            if path in seen:
+                continue
+            seen.add(path)
+            out.append({"name": e.name, "path": path, "size": e.stat().st_size, "used_by": users.get(path, []),
+                        "deletable": base == ISO_DIR})
+    return out
+
+
+def valid_iso(path):
+    path = os.path.realpath(path or "")
+    if not any(i["path"] == path for i in iso_list()):
+        raise AdminError("ISO-Datei nicht gefunden")
+    return path
+
+
+def lan_device():
+    p = run(["/usr/sbin/ip", "-4", "route", "show", "default"], timeout=10)
+    m = re.search(r"\bdev (\S+)", p.stdout or "")
+    if not m:
+        return None
+    dev = m.group(1)
+    return {"dev": dev, "bridge": os.path.isdir(f"/sys/class/net/{dev}/bridge")}
+
+
+def host_info():
+    mem = 0
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemTotal:"):
+                mem = int(line.split()[1]) // 1024
+    try:
+        free = shutil.disk_usage(IMAGES).free
+    except OSError:
+        free = None
+    nat = virsh("net-info", "default", timeout=10)
+    return {"cpus": os.cpu_count() or 1, "memory_mb": mem, "disk_free": free, "lan": lan_device(),
+            "nat": nat.returncode == 0, "iso_dir": str(ISO_DIR),
+            "can_create": os.path.exists("/usr/bin/virt-install"), "can_clone": os.path.exists("/usr/bin/virt-clone"),
+            "uefi": any(os.path.exists(p) for p in OVMF), "tpm": os.path.exists("/usr/bin/swtpm")}
+
+
+def vm_ips(name):
+    for source in ("agent", "lease", "arp"):
+        p = virsh("domifaddr", "--domain", name, "--source", source, timeout=10)
+        ips = re.findall(r"\b(ipv[46])\s+(\S+)", p.stdout or "") if p.returncode == 0 else []
+        ips = [a.split("/")[0] for fam, a in ips if not a.startswith(("fe80", "127."))]
+        if ips:
+            return ips
+    return []
+
+
+def snapshot_list(name):
+    p = virsh("snapshot-list", "--domain", name, timeout=15)
+    if p.returncode:
+        return []
+    cur = virsh("snapshot-current", "--domain", name, "--name", timeout=10)
+    current = cur.stdout.strip() if cur.returncode == 0 else ""
+    snaps = []
+    for line in p.stdout.splitlines()[2:]:
+        cols = re.split(r"\s{2,}", line.strip())
+        if len(cols) >= 3 and SNAPSHOT.fullmatch(cols[0]):
+            snaps.append({"name": cols[0], "created": cols[1], "state": cols[2], "current": cols[0] == current})
+    return snaps
+
+
+def vm_info(name):
+    vm_name(name)
+    state = dom_state(name)
+    root = dom_xml(name)
+    mem_el, vcpu_el = root.find("memory"), root.find("vcpu")
+    unit = (mem_el.get("unit") or "KiB") if mem_el is not None else "KiB"
+    factor = {"KiB": 1 / 1024, "MiB": 1, "GiB": 1024, "b": 1 / 1048576, "bytes": 1 / 1048576}.get(unit, 1 / 1024)
+    disks = []
+    for d in disk_entries(root):
+        if d["device"] == "disk" and d["path"]:
+            d["size"], d["alloc"] = image_size(d["path"])
+        disks.append(d)
+    nets = []
+    for i in root.findall("./devices/interface"):
+        src, mac, model = i.find("source"), i.find("mac"), i.find("model")
+        kind = i.get("type", "")
+        nets.append({"type": kind, "source": (src.get("network") or src.get("bridge") or src.get("dev") or "") if src is not None else "",
+                     "mac": mac.get("address", "") if mac is not None else "", "model": model.get("type", "") if model is not None else ""})
+    os_el = root.find("os")
+    uefi = os_el is not None and (os_el.get("firmware") == "efi" or os_el.find("loader") is not None)
+    auto = virsh("dominfo", "--domain", name, timeout=15).stdout or ""
+    return {"name": name, "state": state, "cpus": int(vcpu_el.text) if vcpu_el is not None else 0,
+            "memory_mb": int(int(mem_el.text) * factor) if mem_el is not None else 0,
+            "disks": disks, "nets": nets, "uefi": uefi, "tpm": root.find("./devices/tpm") is not None,
+            "autostart": bool(re.search(r"^Autostart:\s+enable", auto, re.M)),
+            "ips": vm_ips(name) if state == "running" else [], "snapshots": snapshot_list(name)}
+
+
+def int_in(value, lo, hi, what):
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        raise AdminError(f"Ungültiger Wert für {what}") from None
+    if not lo <= v <= hi:
+        raise AdminError(f"{what}: erlaubt sind {lo} bis {hi}")
+    return v
+
+
+def net_arg(kind, windows):
+    model = "e1000e" if windows else "virtio"
+    if kind == "lan":
+        lan = lan_device()
+        if not lan:
+            raise AdminError("Keine Netzwerkkarte mit Standardroute gefunden")
+        if lan["bridge"]:
+            return f"bridge={lan['dev']},model={model}"
+        return f"type=direct,source={lan['dev']},source_mode=bridge,model={model}"
+    if kind != "nat":
+        raise AdminError("Ungültiges Netzwerk")
+    info = virsh("net-info", "default", timeout=10)
+    if info.returncode:
+        raise AdminError("Das libvirt-Netzwerk „default“ (NAT) fehlt")
+    if not re.search(r"^Active:\s+yes", info.stdout, re.M):
+        require_ok(virsh("net-start", "default", timeout=30))
+        virsh("net-autostart", "default", timeout=10)
+    return f"network=default,model={model}"
+
+
+def vm_create(spec_json):
+    try:
+        spec = json.loads(spec_json)
+        assert isinstance(spec, dict)
+    except (ValueError, AssertionError):
+        raise AdminError("Ungültige Angaben") from None
+    host = host_info()
+    if not host["can_create"]:
+        raise AdminError("virt-install fehlt; bitte install.sh erneut ausführen")
+    name = vm_name(spec.get("name"))
+    if dom_exists(name):
+        raise AdminError(f"Eine VM „{name}“ gibt es bereits")
+    cpus = int_in(spec.get("cpus"), 1, host["cpus"], "CPU-Kerne")
+    mem = int_in(spec.get("memory_mb"), 256, host["memory_mb"], "Arbeitsspeicher (MB)")
+    gb = int_in(spec.get("disk_gb"), 1, 16384, "Festplatte (GB)")
+    os_type = spec.get("os")
+    if os_type not in ("linux", "windows", "other"):
+        raise AdminError("Ungültiger Systemtyp")
+    windows = os_type == "windows"
+    firmware = spec.get("firmware", "bios")
+    if firmware not in ("bios", "uefi", "uefi-tpm"):
+        raise AdminError("Ungültige Firmware")
+    if firmware != "bios" and not host["uefi"]:
+        raise AdminError("UEFI-Firmware (OVMF) ist nicht installiert")
+    if firmware == "uefi-tpm" and not host["tpm"]:
+        raise AdminError("TPM-Emulator (swtpm) ist nicht installiert")
+    iso = valid_iso(spec.get("iso"))
+    disk = IMAGES / f"{name}.qcow2"
+    if disk.exists():
+        raise AdminError(f"Die Datei {disk} existiert bereits")
+    IMAGES.mkdir(mode=0o711, exist_ok=True)
+    bus = "sata" if windows else "virtio"
+    args = ["/usr/bin/virt-install", "--name", name, "--memory", str(mem), "--vcpus", str(cpus),
+            "--disk", f"path={disk},size={gb},format=qcow2,bus={bus}", "--cdrom", iso,
+            "--osinfo", "detect=on,require=off", "--network", net_arg(spec.get("network", "nat"), windows),
+            "--graphics", "vnc,listen=127.0.0.1", "--noautoconsole", "--wait", "0"]
+    if firmware != "bios":
+        args += ["--boot", "uefi"]
+    if firmware == "uefi-tpm":
+        args += ["--tpm", "backend.type=emulator,backend.version=2.0,model=tpm-crb"]
+    require_ok(run(args, timeout=600))
+    if spec.get("autostart"):
+        virsh("autostart", "--domain", name, timeout=15)
+    return {"message": f"VM „{name}“ angelegt und gestartet. Die Installation läuft in der Konsole."}
+
+
+def vm_settings(name, cpus, mem):
+    vm_name(name)
+    require_off(name)
+    host = host_info()
+    cpus = int_in(cpus, 1, host["cpus"], "CPU-Kerne")
+    mem = int_in(mem, 256, host["memory_mb"], "Arbeitsspeicher (MB)")
+    cur = vm_info(name)
+    # Reihenfolge: beim Verkleinern erst den aktuellen Wert, beim Vergrößern erst das Maximum
+    vc = [["setvcpus", "--domain", name, str(cpus), "--config", "--maximum"], ["setvcpus", "--domain", name, str(cpus), "--config"]]
+    for a in (vc if cpus >= cur["cpus"] else vc[::-1]):
+        require_ok(virsh(*a, timeout=20))
+    kib = str(mem * 1024)
+    mm = [["setmaxmem", "--domain", name, kib, "--config"], ["setmem", "--domain", name, kib, "--config"]]
+    for a in (mm if mem >= cur["memory_mb"] else mm[::-1]):
+        require_ok(virsh(*a, timeout=20))
+    return {"message": f"„{name}“: {cpus} CPU-Kerne, {mem} MB Arbeitsspeicher"}
+
+
+def find_disk(name, target, device):
+    if not TARGET.fullmatch(target or ""):
+        raise AdminError("Ungültiges Laufwerk")
+    for d in disk_entries(dom_xml(name)):
+        if d["target"] == target and d["device"] == device:
+            return d
+    raise AdminError("Laufwerk nicht gefunden")
+
+
+def vm_resize(name, target, gb):
+    vm_name(name)
+    d = find_disk(name, target, "disk")
+    gb = int_in(gb, 1, 16384, "Festplatte (GB)")
+    size, _ = image_size(d["path"])
+    if size is None:
+        raise AdminError("Festplattendatei nicht gefunden")
+    if gb * 1024 ** 3 <= size:
+        raise AdminError("Festplatten können nur vergrößert werden")
+    if dom_state(name) == "running":
+        require_ok(virsh("blockresize", "--domain", name, "--path", target, "--size", f"{gb}G", timeout=60))
+    else:
+        require_ok(run(["/usr/bin/qemu-img", "resize", *(["-f", d["format"]] if d["format"] else []), d["path"], f"{gb}G"], timeout=120))
+    return {"message": f"Festplatte {target} auf {gb} GB vergrößert. Die Partition in der VM muss noch erweitert werden."}
+
+
+def vm_media(name, target, iso):
+    vm_name(name)
+    running = dom_state(name) == "running"
+    flags = ["--config"] + (["--live"] if running else [])
+    if target == "new":
+        if iso == "eject":
+            raise AdminError("Keine ISO-Datei gewählt")
+        if running:
+            raise AdminError("Ein CD-Laufwerk kann nur bei ausgeschalteter VM hinzugefügt werden")
+        used = {d["target"] for d in disk_entries(dom_xml(name))}
+        tgt = next(f"sd{c}" for c in "abcdefghijklmnopqrstuvwxyz" if f"sd{c}" not in used)
+        require_ok(virsh("attach-disk", "--domain", name, "--source", valid_iso(iso), "--target", tgt, "--targetbus", "sata",
+                         "--type", "cdrom", "--mode", "readonly", "--config", timeout=30))
+        return {"message": "CD-Laufwerk mit ISO-Datei hinzugefügt"}
+    find_disk(name, target, "cdrom")
+    if iso == "eject":
+        require_ok(virsh("change-media", "--domain", name, "--path", target, "--eject", "--force", *flags, timeout=30))
+        return {"message": "CD ausgeworfen"}
+    require_ok(virsh("change-media", "--domain", name, "--path", target, "--update", "--source", valid_iso(iso), "--force", *flags, timeout=30))
+    return {"message": "ISO-Datei eingelegt"}
+
+
+def vm_delete(name, mode):
+    vm_name(name)
+    if mode not in ("keep", "disks"):
+        raise AdminError("Ungültige Option")
+    require_off(name)
+    disks = [d["path"] for d in disk_entries(dom_xml(name)) if d["device"] == "disk" and d["path"]]
+    base = ["undefine", "--domain", name, "--nvram", "--snapshots-metadata", "--managed-save", "--checkpoints-metadata"]
+    p = virsh(*base, "--tpm", timeout=60)
+    if p.returncode and "tpm" in output(p).lower():
+        p = virsh(*base, timeout=60)   # ältere libvirt kennen --tpm nicht
+    if p.returncode:
+        raise AdminError(output(p) or "VM konnte nicht gelöscht werden")
+    removed, kept = [], []
+    if mode == "disks":
+        still_used = set()
+        for n in all_domains():
+            still_used.update(os.path.realpath(d["path"]) for d in disk_entries(dom_xml(n)) if d["path"])
+        for path in disks:
+            rp = os.path.realpath(path)
+            if rp.startswith(str(IMAGES) + "/") and os.path.isfile(rp) and rp not in still_used:
+                os.unlink(rp)
+                removed.append(rp)
+            else:
+                kept.append(path)
+        virsh("pool-refresh", "default", timeout=15)
+    msg = f"VM „{name}“ gelöscht"
+    if removed:
+        msg += f", {len(removed)} Festplatte(n) entfernt"
+    if kept:
+        msg += f"; behalten (außerhalb von {IMAGES} oder noch benutzt): {', '.join(kept)}"
+    return {"message": msg}
+
+
+def vm_clone(src, new):
+    vm_name(src)
+    vm_name(new)
+    require_off(src)
+    if dom_exists(new):
+        raise AdminError(f"Eine VM „{new}“ gibt es bereits")
+    if not os.path.exists("/usr/bin/virt-clone"):
+        raise AdminError("virt-clone fehlt; bitte install.sh erneut ausführen")
+    require_ok(run(["/usr/bin/virt-clone", "--original", src, "--name", new, "--auto-clone"], timeout=7200))
+    return {"message": f"„{src}“ als „{new}“ geklont"}
+
+
+def vm_snapshot(name, action, snap):
+    vm_name(name)
+    if not SNAPSHOT.fullmatch(snap or ""):
+        raise AdminError("Ungültiger Snapshot-Name (Buchstaben, Ziffern, _ . -)")
+    if action == "create":
+        require_ok(virsh("snapshot-create-as", "--domain", name, "--name", snap, "--atomic", timeout=900))
+        return {"message": f"Snapshot „{snap}“ erstellt"}
+    if action == "revert":
+        require_ok(virsh("snapshot-revert", "--domain", name, "--snapshotname", snap, timeout=900))
+        return {"message": f"Auf Snapshot „{snap}“ zurückgesetzt"}
+    if action == "delete":
+        require_ok(virsh("snapshot-delete", "--domain", name, "--snapshotname", snap, timeout=900))
+        return {"message": f"Snapshot „{snap}“ gelöscht"}
+    raise AdminError("Ungültige Snapshot-Aktion")
+
+
+def iso_delete(path):
+    path = valid_iso(path)
+    iso = next(i for i in iso_list() if i["path"] == path)
+    if not iso["deletable"]:
+        raise AdminError(f"Nur ISO-Dateien in {ISO_DIR} können hier gelöscht werden")
+    if iso["used_by"]:
+        raise AdminError("Die ISO-Datei ist noch eingelegt in: " + ", ".join(iso["used_by"]))
+    os.unlink(path)
+    return {"message": f"„{iso['name']}“ gelöscht"}
+
+
+def vm_command(argv):
+    cmd, args = argv[1], argv[2:]
+    table = {("host", 0): lambda: host_info(), ("isos", 0): lambda: {"isos": iso_list()},
+             ("info", 1): lambda: vm_info(*args), ("create", 1): lambda: vm_create(*args),
+             ("set", 3): lambda: vm_settings(*args), ("resize", 3): lambda: vm_resize(*args),
+             ("media", 3): lambda: vm_media(*args), ("delete", 2): lambda: vm_delete(*args),
+             ("clone", 2): lambda: vm_clone(*args), ("snapshot", 3): lambda: vm_snapshot(*args),
+             ("iso-delete", 1): lambda: iso_delete(*args)}
+    fn = table.get((cmd, len(args)))
+    return fn() if fn else None
+
+
+def tunnel_config():
+    try:
+        data = json.loads(CONFIG.read_text())
+        owner = data["owner"]
+        home = data["home"]
+        code = data["code"]
+        account = pwd.getpwnam(owner)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise AdminError("VS-Code-Tunnel ist nicht konfiguriert; installiere das Projekt erneut") from e
+    if account.pw_uid == 0 or account.pw_dir != home or not os.path.isabs(code) or not os.access(code, os.X_OK):
+        raise AdminError("Ungültige VS-Code-Tunnel-Konfiguration")
+    return owner, home, code
+
+
+def tunnel_cli(args, timeout=45):
+    owner, home, code = tunnel_config()
+    env = {
+        "HOME": home,
+        "USER": owner,
+        "LOGNAME": owner,
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "VSCODE_CLI_DATA_DIR": f"{home}/.vscode/cli",
+    }
+    return run(["/usr/sbin/runuser", "-u", owner, "--", "/usr/bin/env",
+                f"HOME={home}", f"USER={owner}", f"LOGNAME={owner}",
+                f"VSCODE_CLI_DATA_DIR={home}/.vscode/cli", code, "tunnel", *args],
+               timeout=timeout, env={**os.environ, **env})
+
+
+TUNNEL_SUBCOMMANDS = {"status", "kill", "user", "service", "prune", "rename", "unregister", "help"}
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+DEVICE_CODE = re.compile(r"\b([A-Z0-9]{4}-[A-Z0-9]{4})\b")
+DEVICE_URL = re.compile(r"https://(?:github\.com/login/device|microsoft\.com/devicelogin)")
+CONNECTED_HINT = re.compile(r"vscode\.dev/tunnel|Open this link|Connected to an existing tunnel", re.I)
+
+
+def tunnel_procs():
+    owner, home, code = tunnel_config()
+    uid = pwd.getpwnam(owner).pw_uid
+    names = {os.path.basename(code), "code"}
+    try:
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+    except (OSError, ValueError):
+        uptime = 0.0
+    ticks = os.sysconf("SC_CLK_TCK")
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{entry}").st_uid != uid:
+                continue
+            argv = [a.decode(errors="replace") for a in Path(f"/proc/{entry}/cmdline").read_bytes().split(b"\0") if a]
+            if len(argv) < 2 or os.path.basename(argv[0]) not in names or "tunnel" not in argv[1:3]:
+                continue
+            rest = argv[argv.index("tunnel") + 1:]
+            if rest and rest[0] in TUNNEL_SUBCOMMANDS:
+                continue
+            start = int(Path(f"/proc/{entry}/stat").read_text().rsplit(")", 1)[1].split()[19]) / ticks
+        except (OSError, ValueError, IndexError):
+            continue
+        found.append((int(entry), max(0, int(uptime - start))))
+    return found
+
+
+def tunnel_connections(pids):
+    if not pids:
+        return 0
+    try:
+        p = run(["/usr/bin/ss", "-tnpH", "state", "established"], timeout=10)
+    except AdminError:
+        return 0
+    n = 0
+    for line in p.stdout.splitlines():
+        cols = line.split()
+        if len(cols) < 4 or not cols[3].endswith(":443") or cols[3].startswith(("127.", "[::1]")):
+            continue
+        if pids & {int(x) for x in re.findall(r"pid=(\d+)", line)}:
+            n += 1
+    return n
+
+
+def tunnel_log(lines=40):
+    try:
+        p = run(["/usr/bin/journalctl", "-u", UNIT, "-n", str(lines), "--no-pager", "-o", "cat"], timeout=10)
+    except AdminError:
+        return []
+    return [ANSI.sub("", l).strip()[:300] for l in (p.stdout or "").splitlines() if l.strip()]
+
+
+def tunnel_login(log):
+    last_login = last_ok = -1
+    for i, line in enumerate(log):
+        if DEVICE_URL.search(line) and DEVICE_CODE.search(line):
+            last_login = i
+        if CONNECTED_HINT.search(line):
+            last_ok = i
+    if last_login < 0 or last_ok > last_login:
+        return None
+    m = DEVICE_CODE.search(log[last_login])
+    return {"url": DEVICE_URL.search(log[last_login]).group(0), "code": m.group(1)}
+
+
+def tunnel_state():
+    owner, home, code = tunnel_config()
+    cli, cli_error = {}, None
+    try:
+        p = tunnel_cli(["status"], timeout=12)
+        if p.returncode == 0:
+            cli = json.loads(p.stdout) or {}
+        else:
+            cli_error = output(p)
+    except (AdminError, ValueError) as e:
+        cli_error = str(e)
+    tunnel = cli.get("tunnel") or {}
+    procs = tunnel_procs()
+    pids = {pid for pid, _ in procs}
+    established = tunnel_connections(pids)
+    uptime = max((age for _, age in procs), default=0)
+    service_state = output(run(["/usr/bin/systemctl", "is-active", UNIT], timeout=10)) or "inactive"
+    if not procs:
+        state = "stopped"
+    elif tunnel.get("tunnel") == "Connected" and established > 0:
+        state = "connected"
+    elif uptime < 45:
+        state = "connecting"
+    else:
+        state = "disconnected"
+    log = tunnel_log() if state != "connected" or service_state not in ("active", "inactive") else []
+    login = tunnel_login(log) if state in ("connecting", "disconnected") else None
+    if login:
+        state = "login"
+    return {
+        "configured": True,
+        "state": state,
+        "connected": state == "connected",
+        "name": tunnel.get("name"),
+        "service_state": service_state,
+        "service_installed": cli.get("service_installed", False),
+        "processes": len(procs),
+        "connections": established,
+        "uptime_s": uptime,
+        "login": login,
+        "last_fail_reason": tunnel.get("last_fail_reason") or (cli_error if state != "connected" else None),
+        "log": log[-10:],
+    }
+
+
+def tunnel_halt():
+    p = run(["/usr/bin/systemctl", "stop", UNIT], timeout=60)
+    if p.returncode:
+        raise AdminError(output(p) or "VS-Code-Tunnel-Dienst konnte nicht gestoppt werden")
+    if tunnel_procs():
+        try:
+            tunnel_cli(["kill"], timeout=15)
+        except AdminError:
+            pass
+    for sig, grace in ((None, 3), (signal.SIGTERM, 2), (signal.SIGKILL, 2)):
+        if sig:
+            for pid, _ in tunnel_procs():
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    pass
+        for _ in range(grace * 2):
+            if not tunnel_procs():
+                return
+            time.sleep(0.5)
+    raise AdminError("Der Tunnel-Prozess lässt sich nicht beenden")
+
+
+def tunnel_action(action):
+    state = tunnel_state()
+    if action == "status":
+        return state
+    if action not in ("start", "stop", "restart"):
+        raise AdminError("Ungültige Tunnel-Aktion")
+    if action == "start" and state["state"] == "connected":
+        return {**state, "message": "VS-Code-Tunnel ist bereits verbunden"}
+    # Läuft der Dienst schon (z. B. "aktiv", aber ohne Verbindung), reicht ein Start nicht: erst sauber beenden
+    if action in ("stop", "restart") or state["processes"] or state["service_state"] in ("active", "activating"):
+        tunnel_halt()
+        if action == "stop":
+            return {**tunnel_state(), "message": "VS-Code-Tunnel gestoppt"}
+    run(["/usr/bin/systemctl", "reset-failed", UNIT], timeout=10)
+    p = run(["/usr/bin/systemctl", "start", UNIT], timeout=60)
+    if p.returncode:
+        raise AdminError(output(p) or "VS-Code-Tunnel-Dienst konnte nicht gestartet werden")
+    return {**tunnel_state(), "message": "VS-Code-Tunnel wird neu gestartet" if action == "restart" else "VS-Code-Tunnel wird gestartet"}
+
+
+APT_LOCK = "/run/lock/server-management-apt.lock"
+FIND_LIMIT = 500
+LISTS_STAMP = "/var/lib/apt/periodic/update-success-stamp"
+
+
+def apt_env():
+    return {**os.environ, "DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8", "APT_LISTCHANGES_FRONTEND": "none"}
+
+
+def apt_lock():
+    """Nur verändernde APT-Aktionen laufen einzeln; Lesen (Suche, Details, Vorschau) bleibt jederzeit möglich."""
+    try:
+        lock = open(APT_LOCK, "a")
+    except OSError as e:
+        raise AdminError(f"APT-Sperrdatei kann nicht geöffnet werden: {e}") from e
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as e:
+        lock.close()
+        raise AdminError("Eine APT-Aktion läuft bereits") from e
+    except OSError as e:
+        lock.close()
+        raise AdminError(f"APT-Sperre kann nicht gesetzt werden: {e}") from e
+    return lock
+
+
+def installed_packages():
+    p = run(["/usr/bin/dpkg-query", "-W", "-f=${Package}\t${db:Status-Abbrev}\t${Version}\t${binary:Summary}\n"], timeout=30)
+    out = {}
+    for line in p.stdout.splitlines():
+        parts = line.split("\t", 3)
+        if len(parts) == 4 and parts[1].startswith("ii"):
+            out[parts[0]] = (parts[2], parts[3])
+    return out
+
+
+def lists_updated():
+    try:
+        return int(os.stat(LISTS_STAMP).st_mtime)
+    except OSError:
+        pass
+    try:
+        times = [e.stat().st_mtime for e in os.scandir("/var/lib/apt/lists") if e.is_file()]
+        return int(max(times)) if times else None
+    except OSError:
+        return None
+
+
+UPGRADABLE = re.compile(r"^(\S+?)/(\S+) (\S+) (\S+) \[upgradable from: (\S+?)\]")
+
+
+def apt_updates():
+    p = run(["/usr/bin/apt", "list", "--upgradable"], timeout=60, env=apt_env())
+    if p.returncode:
+        raise AdminError(output(p) or "Update-Liste konnte nicht gelesen werden")
+    items = []
+    for line in p.stdout.splitlines():
+        m = UPGRADABLE.match(line)
+        if m:
+            name, source, new, arch, old = m.groups()
+            items.append({"name": name, "source": source, "new": new, "old": old, "arch": arch,
+                          "security": "security" in source})
+    items.sort(key=lambda x: (not x["security"], x["name"]))
+    return {"items": items, "count": len(items), "security": sum(1 for x in items if x["security"]),
+            "lists_updated": lists_updated(),
+            "message": "\n".join(f"{x['name']} {x['old']} -> {x['new']}" for x in items) or "Keine Updates verfügbar"}
+
+
+def apt_find(mode, query):
+    if mode not in ("all", "names", "installed"):
+        raise AdminError("Ungültiger Suchmodus")
+    if query and not SEARCH.fullmatch(query):
+        raise AdminError("Ungültiger Suchbegriff")
+    if not query and mode != "installed":
+        raise AdminError("Bitte einen Suchbegriff eingeben")
+    inst, q = installed_packages(), query.lower()
+    if mode == "installed":
+        hits = [{"name": n, "summary": sm, "installed": v} for n, (v, sm) in inst.items()
+                if not q or q in n.lower() or q in sm.lower()]
+    else:
+        args = ["/usr/bin/apt-cache", "search"] + (["--names-only"] if mode == "names" else []) + ["--", query]
+        p = run(args, timeout=60, env=apt_env())
+        if p.returncode:
+            raise AdminError(output(p) or "Paketsuche fehlgeschlagen")
+        hits = []
+        for line in p.stdout.splitlines():
+            name, sep, summary = line.partition(" - ")
+            if sep and PACKAGE.fullmatch(name):
+                hits.append({"name": name, "summary": summary.strip(), "installed": inst.get(name, (None,))[0]})
+    hits.sort(key=lambda h: (0 if h["name"] == q else 1 if h["name"].startswith(q) else 2 if q in h["name"] else 3, h["name"]))
+    return {"results": hits[:FIND_LIMIT], "total": len(hits), "limit": FIND_LIMIT}
+
+
+def parse_stanza(text):
+    fields, key = {}, None
+    for line in text.splitlines():
+        if not line.strip():
+            if fields:
+                break
+            continue
+        if line[0] in " \t" and key:
+            fields[key] += "\n" + line.strip()
+        else:
+            key, _, value = line.partition(":")
+            fields[key] = value.strip()
+    return fields
+
+
+def dep_names(value):
+    names = []
+    for part in (value or "").split(","):
+        name = re.split(r"[ (|:]", part.strip(), 1)[0]
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def to_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def apt_info(package):
+    if not PACKAGE.fullmatch(package or ""):
+        raise AdminError("Ungültiger Paketname")
+    p = run(["/usr/bin/apt-cache", "show", "--no-all-versions", "--", package], timeout=30, env=apt_env())
+    f = parse_stanza(p.stdout) if p.returncode == 0 else {}
+    if not f.get("Package"):
+        raise AdminError("Paket nicht gefunden")
+    desc = f.get("Description") or f.get("Description-en") or ""
+    summary, _, long_desc = desc.partition("\n")
+    long_desc = "\n".join("" if l.strip() == "." else l for l in long_desc.splitlines()).strip()
+    return {"name": f["Package"], "version": f.get("Version"), "installed_version": installed_packages().get(package, (None,))[0],
+            "section": f.get("Section"), "priority": f.get("Priority"), "architecture": f.get("Architecture"),
+            "maintainer": f.get("Maintainer"), "homepage": f.get("Homepage"),
+            "installed_size_kb": to_int(f.get("Installed-Size")), "download_size": to_int(f.get("Size")),
+            "depends": dep_names(f.get("Depends"))[:40], "recommends": dep_names(f.get("Recommends"))[:20],
+            "summary": summary.strip(), "description": long_desc}
+
+
+INST_UP = re.compile(r"^Inst (\S+) \[([^\]]+)\] \((\S+)")
+INST_NEW = re.compile(r"^Inst (\S+) \((\S+)")
+REMV = re.compile(r"^Remv (\S+)")
+NEED = re.compile(r"^Need to get (.+?) of archives")
+DISK = re.compile(r"^After this operation, (.+?) (?:of additional )?disk space will be (used|freed)")
+
+
+def apt_preview(operation, package):
+    if not PACKAGE.fullmatch(package or ""):
+        raise AdminError("Ungültiger Paketname")
+    p = run(["/usr/bin/apt-get", "-s", operation, package], timeout=120, env=apt_env())
+    text = output(p)
+    if p.returncode:
+        raise AdminError(text or f"APT-Aktion fehlgeschlagen (Exit-Code {p.returncode})")
+    res = {"install": [], "upgrade": [], "remove": [], "download": None, "disk": None, "message": text or "Aktion erfolgreich"}
+    for line in (p.stdout or "").splitlines():
+        if m := INST_UP.match(line):
+            res["upgrade"].append({"name": m[1], "old": m[2], "new": m[3]})
+        elif m := INST_NEW.match(line):
+            res["install"].append({"name": m[1], "version": m[2]})
+        elif m := REMV.match(line):
+            res["remove"].append(m[1])
+        elif m := NEED.match(line):
+            res["download"] = m[1]
+        elif m := DISK.match(line):
+            res["disk"] = ("+" if m[2] == "used" else "-") + m[1]
+    return res
+
+
+def apt_run(action, package=None):
+    if action == "updates":
+        return apt_updates()
+    if action in ("preview-install", "preview-remove"):
+        return apt_preview(action.removeprefix("preview-"), package)
+    if action == "info":
+        return apt_info(package)
+    raise AdminError("Ungültige APT-Aktion")
+
+
+def upgradable_names():
+    p = run(["/usr/bin/apt", "list", "--upgradable"], timeout=60, env=apt_env())
+    names = []
+    for line in p.stdout.splitlines():
+        m = UPGRADABLE.match(line)
+        if m and PACKAGE.fullmatch(m[1]) and m[1] not in names:
+            names.append(m[1])
+    return names
+
+
+def apt_stream(action, package=None, dry=False):
+    base = ["/usr/bin/apt-get", "-o", "Dpkg::Use-Pty=0", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"]
+    sim = ["-s"] if dry else []
+    if action not in ("update", "upgrade", "install", "remove"):
+        print("Ungültige APT-Aktion", flush=True)
+        return 2
+    if action in ("install", "remove") and not PACKAGE.fullmatch(package or ""):
+        print("Ungültiger Paketname", flush=True)
+        return 2
+    try:
+        lock = apt_lock()
+    except AdminError as e:
+        print(str(e), flush=True)
+        return 1
+    try:
+        if action == "update":
+            args, timeout = ["/usr/bin/apt-get", "-o", "Dpkg::Use-Pty=0"] + sim + ["update"], 600
+        elif action == "upgrade":
+            # Alle aktualisierbaren Pakete gezielt in einem Durchgang. Anders als "apt-get upgrade" werden dabei auch
+            # zurückgehaltene Pakete (z. B. schrittweise ausgerollte Updates) mitgenommen, genau wie bei einzelner Installation.
+            names = upgradable_names()
+            if not names:
+                print("0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.", flush=True)
+                return 0
+            check = run(base + ["-s", "install", "--only-upgrade"] + names, timeout=300, env=apt_env())
+            if check.returncode:
+                print(output(check) or "Update-Prüfung fehlgeschlagen", flush=True)
+                return check.returncode
+            removals = [m[1] for line in check.stdout.splitlines() if (m := REMV.match(line))]
+            if removals:  # nie stillschweigend Pakete entfernen
+                print("E: Die Updates würden Pakete entfernen (" + ", ".join(removals[:15]) + "). Es wurde nichts geändert. "
+                      "Bitte diese Pakete einzeln im Paketmanager prüfen.", flush=True)
+                return 3
+            args, timeout = base + sim + ["-y", "install", "--only-upgrade"] + names, 1800
+        else:
+            args, timeout = base + sim + ["-y", action, package], 900
+        p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+                             bufsize=1, env=apt_env(), start_new_session=True)
+        expired = []
+
+        def stop(sig):
+            try:
+                os.killpg(p.pid, sig)
+            except ProcessLookupError:
+                pass
+
+        def on_timeout():
+            expired.append(True)
+            stop(signal.SIGTERM)
+            threading.Timer(15, stop, args=(signal.SIGKILL,)).start()
+
+        timer = threading.Timer(timeout, on_timeout)
+        timer.start()
+        for line in p.stdout:
+            print(line.rstrip("\n"), flush=True)
+        code = p.wait()
+        timer.cancel()
+        if expired:
+            print(f"Zeitüberschreitung nach {timeout} s, Aktion abgebrochen", flush=True)
+            return 124
+        return code
+    finally:
+        lock.close()
+
+
+def main(argv):
+    try:
+        if argv == ["vms", "list"]:
+            return emit({"domains": domain_list()})
+        if len(argv) >= 2 and argv[0] == "vms":
+            res = vm_command(argv)
+            if res is not None:
+                return emit(res)
+        if len(argv) == 3 and argv[:2] == ["vms", "display"]:
+            return emit(vm_display(argv[2]))
+        if len(argv) == 3 and argv[0] == "vms":
+            return emit({"message": vm_action(argv[1], argv[2])})
+        if len(argv) == 2 and argv[0] == "tunnel":
+            return emit(tunnel_action(argv[1]))
+        if argv and argv[0] == "apt-stream" and len(argv) in (2, 3):
+            return apt_stream(argv[1], argv[2] if len(argv) == 3 else None)
+        if len(argv) == 2 and argv[0] == "apt":
+            return emit(apt_run(argv[1]))
+        if len(argv) == 3 and argv[0] == "apt":
+            return emit(apt_run(argv[1], argv[2]))
+        if len(argv) == 4 and argv[:2] == ["apt", "find"]:
+            return emit(apt_find(argv[2], argv[3]))
+        return emit({"error": "Ungültiger Aufruf"}, 2)
+    except AdminError as e:
+        return emit({"error": str(e)}, 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

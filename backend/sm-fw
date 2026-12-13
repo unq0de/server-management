@@ -1,0 +1,683 @@
+#!/usr/bin/python3 -I
+"""Privilegierter Helfer (per sudo als root): Firewall (ufw) für die Firewall-Seite des Dashboards.
+
+  sm-fw status                 Zustand, Standardregeln, Regeln, geschützte Ports, Heimnetze (JSON)
+  sm-fw ports                  lauschende Ports und ob die Firewall sie durchlässt
+  sm-fw log [n]                zuletzt blockierte Verbindungen ([UFW BLOCK] im Kernel-Log)
+  sm-fw services               Dienste (gruppierte Ports) mit Zugriff: blocked / lan / any / custom
+  sm-fw access                 Zugriff auf einen Dienst setzen (JSON auf stdin: ports, proto, level, name)
+  sm-fw add                    Regel anlegen          (JSON auf stdin)
+  sm-fw delete                 Regel löschen          (JSON auf stdin: number, match)
+  sm-fw enable | disable       Firewall ein-/ausschalten (JSON auf stdin: confirm)
+  sm-fw default                Standardregel setzen   (JSON auf stdin: direction, policy)
+  sm-fw logging                Protokollierung        (JSON auf stdin: level)
+
+Wird von install.sh root-eigen nach /usr/local/sbin kopiert und prüft alle Eingaben selbst: dem Aufrufer
+(dem Dashboard-Dienst) wird nicht vertraut. ufw wird nur mit selbst gebauten Argumentlisten aufgerufen.
+
+Aussperr-Schutz („nur warnen“): Änderungen, nach denen SSH oder das Dashboard (80/443) nicht mehr erreichbar
+wären, werden mit {"error", "risk": [...]} abgelehnt, solange nicht "confirm": true mitkommt."""
+import fcntl
+import ipaddress
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+CONFIG = Path("/etc/server-management/files.json")
+DEFAULTS = Path("/etc/default/ufw")
+UFW_CONF = Path("/etc/ufw/ufw.conf")
+LOCK = "/run/lock/server-management-fw.lock"
+BIN = {"ufw": "/usr/sbin/ufw", "ss": "/usr/bin/ss", "ip": "/usr/sbin/ip", "journalctl": "/usr/bin/journalctl", "sshd": "/usr/sbin/sshd",
+       "systemctl": "/usr/bin/systemctl"}
+DASHBOARD = [80, 443]
+POLICY = {"ACCEPT": "allow", "DROP": "deny", "REJECT": "reject"}
+ACTIONS = ("allow", "deny", "reject", "limit")
+PORTSPEC = re.compile(r"^\d{1,5}(:\d{1,5})?(,\d{1,5}(:\d{1,5})?){0,14}$")
+BAD_TEXT = re.compile(r"[\x00-\x1f\x7f'\"\\]")
+RULE = re.compile(r"^\[\s*(\d+)\]\s+(.+?)\s+(ALLOW|DENY|REJECT|LIMIT)\s+(IN|OUT|FWD)?\s*(.*?)(?:\s+#\s?(.*))?$")
+
+
+class FwError(Exception):
+    def __init__(self, msg, risk=None):
+        super().__init__(msg)
+        self.risk = risk
+
+
+def emit(value, code=0):
+    print(json.dumps(value, ensure_ascii=False))
+    return code
+
+
+def run(args, timeout=30, check=False):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env={"LANG": "C", "LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
+    except subprocess.TimeoutExpired as e:
+        raise FwError("Die Systemaktion hat zu lange gedauert") from e
+    except OSError as e:
+        raise FwError(f"Programm nicht gefunden: {args[0]}") from e
+    if check and p.returncode:
+        raise FwError("ufw meldet einen Fehler: " + (p.stderr or p.stdout).strip()[-300:])
+    return p
+
+
+def read_stdin():
+    try:
+        data = json.loads(sys.stdin.read(65536) or "{}")
+    except ValueError as e:
+        raise FwError("Ungültige Eingabe") from e
+    if not isinstance(data, dict):
+        raise FwError("Ungültige Eingabe")
+    return data
+
+
+def kv_file(path):
+    out = {}
+    try:
+        for line in path.read_text().splitlines():
+            m = re.match(r'^\s*([A-Z_]+)\s*=\s*"?([^"#]*)"?', line)
+            if m:
+                out[m.group(1)] = m.group(2).strip()
+    except OSError:
+        pass
+    return out
+
+
+def parse_rules(text):
+    rules = []
+    for line in text.splitlines():
+        m = RULE.match(line.rstrip())
+        if not m:
+            continue
+        num, to, action, direction, frm, comment = m.groups()
+        v6 = "(v6)" in to or "(v6)" in frm
+        rules.append({"number": int(num), "to": to.strip(), "action": action.lower(), "direction": (direction or "IN").lower(),
+                      "from": frm.strip(), "comment": (comment or "").strip(), "v6": v6, "line": line.strip()[line.strip().index("]") + 1:].strip()})
+    for r in rules:
+        if r["v6"]:
+            continue
+        for x in rules:
+            if (x["v6"] and x["action"] == r["action"] and x["direction"] == r["direction"] and x["comment"] == r["comment"]
+                    and x["to"].replace(" (v6)", "") == r["to"] and x["from"].replace(" (v6)", "") == r["from"]):
+                r["twin"] = x["number"]
+                x["twin_of"] = r["number"]
+                break
+    return rules
+
+
+_apps = {}
+
+
+def app_ports(name):
+    if name not in _apps:
+        p = run([BIN["ufw"], "app", "info", name])
+        ports = set()
+        if p.returncode == 0:
+            m = re.search(r"Ports?:\s*\n((?:\s+\S.*\n?)+)", p.stdout)
+            for line in (m.group(1).split() if m else []):
+                ports |= spec_ports(line)
+        _apps[name] = ports
+    return _apps[name]
+
+
+def spec_ports(spec):
+    spec = spec.strip()
+    proto = None
+    if "/" in spec:
+        spec, proto = spec.rsplit("/", 1)
+        proto = proto if proto in ("tcp", "udp") else None
+    out = set()
+    for part in spec.split(","):
+        if re.fullmatch(r"\d+", part):
+            out.add((int(part), proto))
+        elif re.fullmatch(r"\d+:\d+", part):
+            a, b = map(int, part.split(":"))
+            out.add(((a, b), proto))
+    return out
+
+
+def rule_target(rule):
+    to = rule["to"].replace(" (v6)", "").strip()
+    if " on " in to:
+        return None
+    if to == "Anywhere":
+        return "all"
+    first = to.split(" ")[0]
+    if re.fullmatch(r"[\d,:]+(/(tcp|udp))?", first):
+        return spec_ports(first)
+    if re.fullmatch(r"[\d.:a-fA-F/]+", first):
+        return "all"
+    return app_ports(to)
+
+
+def covers(target, port, proto):
+    if target == "all":
+        return True
+    if not target:
+        return False
+    for p, pr in target:
+        if pr is not None and pr != proto:
+            continue
+        if (isinstance(p, int) and p == port) or (isinstance(p, tuple) and p[0] <= port <= p[1]):
+            return True
+    return False
+
+
+def port_state(rules, default_in, active, port, proto):
+    """Wie die Firewall eingehende Verbindungen auf diesen Port behandelt (erste passende Regel gewinnt).
+    allowed / limited / restricted (nur von bestimmten Adressen) / blocked / open (Firewall aus)."""
+    if not active:
+        return {"state": "open", "sources": []}
+    sources = []
+    for r in rules:
+        if r["direction"] != "in" or r["v6"]:
+            continue
+        if not covers(rule_target(r), port, proto):
+            continue
+        frm = r["from"].split(" ")[0]
+        anywhere = frm == "Anywhere"
+        if anywhere:
+            if r["action"] in ("allow", "limit"):
+                return {"state": "allowed" if r["action"] == "allow" else "limited", "sources": []}
+            return {"state": "restricted" if sources else "blocked", "sources": sources}
+        if r["action"] in ("allow", "limit"):
+            sources.append(frm)
+    if sources:
+        return {"state": "restricted", "sources": sources}
+    return {"state": "allowed" if default_in == "allow" else "blocked", "sources": []}
+
+
+def ssh_ports():
+    ports = set()
+    p = run([BIN["sshd"], "-T"], timeout=10)
+    for line in p.stdout.splitlines():
+        if line.startswith("port "):
+            try:
+                ports.add(int(line.split()[1]))
+            except ValueError:
+                pass
+    p = run([BIN["systemctl"], "show", "ssh.socket", "-p", "Listen", "-p", "ActiveState"], timeout=10)
+    if "ActiveState=active" in p.stdout:
+        for m in re.finditer(r"(?:^|[\s:\]])(\d{1,5}) \(Stream\)", p.stdout):
+            ports.add(int(m.group(1)))
+    return sorted(ports) or [22]
+
+
+def home_networks():
+    try:
+        nets = json.loads(CONFIG.read_text()).get("hosts_allow") or []
+    except (OSError, ValueError, AttributeError):
+        nets = []
+    out = []
+    for n in nets:
+        try:
+            net = ipaddress.ip_network(n, strict=False)
+        except ValueError:
+            continue
+        if not net.is_loopback:
+            out.append(str(net))
+    return out or ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"]
+
+
+def state():
+    st = run([BIN["ufw"], "status", "numbered"])
+    if st.returncode:
+        raise FwError("ufw ist nicht verfügbar: " + (st.stderr or st.stdout).strip()[-200:])
+    active = "Status: active" in st.stdout
+    d = kv_file(DEFAULTS)
+    conf = kv_file(UFW_CONF)
+    return {
+        "active": active,
+        "defaults": {"incoming": POLICY.get(d.get("DEFAULT_INPUT_POLICY", "DROP"), "deny"),
+                     "outgoing": POLICY.get(d.get("DEFAULT_OUTPUT_POLICY", "ACCEPT"), "allow"),
+                     "routed": POLICY.get(d.get("DEFAULT_FORWARD_POLICY", "DROP"), "deny")},
+        "logging": (conf.get("LOGLEVEL") or "off").lower(),
+        "rules": parse_rules(st.stdout),
+    }
+
+
+def protected():
+    out = [{"port": p, "proto": "tcp", "what": "SSH"} for p in ssh_ports()]
+    out += [{"port": p, "proto": "tcp", "what": "Dashboard"} for p in DASHBOARD]
+    return out
+
+
+def unreachable(rules, default_in, active, prot):
+    lost = []
+    for x in prot:
+        if port_state(rules, default_in, active, x["port"], x["proto"])["state"] == "blocked":
+            lost.append(x)
+    return lost
+
+
+def risk_text(before, after):
+    gone = [x for x in after if x not in before]
+    return [f"{x['what']} (Port {x['port']}) wäre danach nicht mehr erreichbar" for x in gone]
+
+
+def guard(data, new_rules=None, default_in=None, active=None, cur=None, prot=None, extra=None):
+    cur = cur or state()
+    prot = prot or protected()
+    before = unreachable(cur["rules"], cur["defaults"]["incoming"], cur["active"], prot)
+    after = unreachable(cur["rules"] if new_rules is None else new_rules,
+                        cur["defaults"]["incoming"] if default_in is None else default_in,
+                        cur["active"] if active is None else active, prot)
+    risk = risk_text(before, after) + (extra or [])
+    if risk and data.get("confirm") is not True:
+        raise FwError("Diese Änderung kann dich aussperren", risk)
+    return risk
+
+
+def cmd_status():
+    s = state()
+    s["protected"] = protected()
+    s["hosts"] = home_networks()
+    return s
+
+
+def parse_ss(text):
+    ports = {}
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) < 5:
+            continue
+        proto = f[0]
+        if proto not in ("tcp", "udp"):
+            continue
+        local = f[4]
+        addr, _, port = local.rpartition(":")
+        addr = addr.strip("[]")
+        if not port.isdigit():
+            continue
+        a = addr.split("%")[0]
+        if "%lo" in addr or a in ("::1", "localhost") or a.startswith("127."):
+            continue
+        procs = re.findall(r'\("([^"]+)"', " ".join(f[5:]))
+        k = (int(port), proto)
+        e = ports.setdefault(k, {"port": int(port), "proto": proto, "addresses": [], "processes": []})
+        if addr not in e["addresses"]:
+            e["addresses"].append(addr)
+        for p in procs:
+            if p not in e["processes"]:
+                e["processes"].append(p)
+    return sorted(ports.values(), key=lambda x: (x["port"], x["proto"]))
+
+
+def cmd_ports():
+    s = state()
+    p = run([BIN["ss"], "-tulnpH"])
+    out = parse_ss(p.stdout)
+    for e in out:
+        e.update(port_state(s["rules"], s["defaults"]["incoming"], s["active"], e["port"], e["proto"]))
+    return {"ports": out, "active": s["active"]}
+
+
+LOG_KV = re.compile(r"\b(IN|OUT|SRC|DST|PROTO|SPT|DPT)=(\S*)")
+
+
+def parse_log(text):
+    out = []
+    for line in text.splitlines():
+        if "UFW BLOCK" not in line:
+            continue
+        kv = dict(LOG_KV.findall(line))
+        out.append({"time": line.split(" ")[0], "in": kv.get("IN", ""), "src": kv.get("SRC", ""), "dst": kv.get("DST", ""),
+                    "proto": kv.get("PROTO", "").lower(), "spt": kv.get("SPT", ""), "dpt": kv.get("DPT", "")})
+    return out
+
+
+def cmd_log(n):
+    n = max(1, min(int(n), 200))
+    p = run([BIN["journalctl"], "-k", "-g", "UFW BLOCK", "-n", str(n), "-o", "short-iso", "--no-pager", "-q"], timeout=30)
+    if p.returncode not in (0, 1):
+        p = run([BIN["journalctl"], "-k", "-n", "20000", "-o", "short-iso", "--no-pager", "-q"], timeout=60)
+    rows = parse_log(p.stdout)[-n:]
+    rows.reverse()
+    return {"entries": rows, "logging": (kv_file(UFW_CONF).get("LOGLEVEL") or "off").lower()}
+
+
+def clean_rule(data, hosts):
+    action = data.get("action")
+    if action not in ACTIONS:
+        raise FwError("Ungültige Aktion")
+    port = str(data.get("port") or "").replace(" ", "")
+    proto = data.get("proto") or "any"
+    if proto not in ("tcp", "udp", "any"):
+        raise FwError("Ungültiges Protokoll")
+    if not PORTSPEC.match(port):
+        raise FwError("Ungültiger Port (z. B. 8080, 80,443 oder 6000:6010)")
+    for part in port.split(","):
+        nums = [int(x) for x in part.split(":")]
+        if any(not 1 <= x <= 65535 for x in nums) or (len(nums) == 2 and nums[0] >= nums[1]):
+            raise FwError("Ports müssen zwischen 1 und 65535 liegen (Bereiche aufsteigend)")
+    if ("," in port or ":" in port) and proto == "any":
+        raise FwError("Für Portlisten und -bereiche bitte TCP oder UDP wählen")
+    src = str(data.get("from") or "any").strip()
+    if src == "lan":
+        sources = hosts
+    elif src == "any":
+        sources = ["any"]
+    else:
+        try:
+            sources = [str(ipaddress.ip_network(src, strict=False))]
+        except ValueError as e:
+            raise FwError("Ungültige Quelle (IP-Adresse oder Netz, z. B. 192.168.1.0/24)") from e
+    comment = str(data.get("comment") or "").strip()
+    if len(comment) > 60 or BAD_TEXT.search(comment):
+        raise FwError("Kommentar: höchstens 60 Zeichen, ohne Anführungszeichen und Steuerzeichen")
+    return action, port, proto, sources, comment
+
+
+def rule_args(action, port, proto, src, comment):
+    # Sperr-Regeln oben einfügen, sonst hätte eine frühere Erlaubnis Vorrang
+    args = [BIN["ufw"], "prepend" if action in ("deny", "reject") else action]
+    if action in ("deny", "reject"):
+        args.append(action)
+    if proto != "any":
+        args += ["proto", proto]
+    args += ["from", src, "to", "any", "port", port]
+    if comment:
+        args += ["comment", comment]
+    return args
+
+
+def simulated(rules, action, port, proto, sources, comment):
+    to = port + ("/" + proto if proto != "any" else "")
+    new = [{"number": 0, "to": to, "action": action, "direction": "in", "from": "Anywhere" if s == "any" else s,
+            "comment": comment, "v6": False} for s in sources]
+    return new + rules if action in ("deny", "reject") else rules + new
+
+
+def cmd_add(data):
+    hosts = home_networks()
+    action, port, proto, sources, comment = clean_rule(data, hosts)
+    cur = state()
+    risk = guard(data, new_rules=simulated(cur["rules"], action, port, proto, sources, comment), cur=cur)
+    for src in sources:
+        run(rule_args(action, port, proto, src, comment), check=True)
+    return {"message": "Regel angelegt", "count": len(sources), "risk": risk}
+
+
+def cmd_delete(data):
+    try:
+        num = int(data.get("number"))
+    except (TypeError, ValueError) as e:
+        raise FwError("Ungültige Regelnummer") from e
+    match = str(data.get("match") or "")
+    cur = state()
+    r = next((x for x in cur["rules"] if x["number"] == num), None)
+    if not r or r["line"] != match:
+        raise FwError("Die Regelliste hat sich inzwischen geändert. Bitte neu laden.")
+    gone = {num} | ({r["twin"]} if r.get("twin") else set())
+    risk = guard(data, new_rules=[x for x in cur["rules"] if x["number"] not in gone], cur=cur)
+    for n in sorted(gone, reverse=True):  # hinten zuerst, sonst verschieben sich die Nummern
+        run([BIN["ufw"], "--force", "delete", str(n)], check=True)
+    return {"message": "Regel gelöscht", "risk": risk}
+
+
+def cmd_enable(data):
+    risk = guard(data, active=True)
+    run([BIN["ufw"], "--force", "enable"], check=True, timeout=60)
+    return {"message": "Firewall eingeschaltet", "risk": risk}
+
+
+def cmd_disable(data):
+    cur = state()
+    extra = ["Ohne Firewall sind alle lauschenden Dienste aus dem Netzwerk erreichbar"] if cur["active"] else []
+    risk = guard(data, cur=cur, extra=extra)
+    run([BIN["ufw"], "disable"], check=True, timeout=60)
+    return {"message": "Firewall ausgeschaltet", "risk": risk}
+
+
+def cmd_default(data):
+    direction, policy = data.get("direction"), data.get("policy")
+    if direction not in ("incoming", "outgoing") or policy not in ("allow", "deny", "reject"):
+        raise FwError("Ungültige Standardregel")
+    extra = []
+    if direction == "outgoing" and policy != "allow":
+        extra = ["Ausgehend sperren unterbricht Updates, DNS und alles, was der Server selbst abruft, solange es keine passenden Regeln gibt"]
+    if direction == "incoming" and policy == "allow":
+        extra = ["Eingehend erlauben öffnet alle lauschenden Dienste für das Netzwerk"]
+    risk = guard(data, default_in=policy if direction == "incoming" else None, extra=extra)
+    run([BIN["ufw"], "default", policy, direction], check=True)
+    return {"message": "Standardregel gesetzt", "risk": risk}
+
+
+def cmd_logging(data):
+    level = data.get("level")
+    if level not in ("off", "low", "medium"):
+        raise FwError("Ungültige Protokollstufe")
+    run([BIN["ufw"], "logging", level], check=True)
+    return {"message": "Protokollierung geändert"}
+
+
+KNOWN = {8096: "Jellyfin", 8920: "Jellyfin (HTTPS)", 32400: "Plex", 25565: "Minecraft", 8123: "Home Assistant", 51820: "WireGuard",
+         53: "DNS", 5353: "mDNS (Geräteerkennung)", 3389: "Remote Desktop", 5900: "VNC", 1900: "UPnP / DLNA", 631: "Drucker (CUPS)",
+         9090: "Cockpit", 8384: "Syncthing", 22000: "Syncthing", 1883: "MQTT", 3306: "MySQL", 5432: "PostgreSQL", 6379: "Redis",
+         19999: "Netdata", 9000: "Portainer", 8443: "Web (8443)", 8080: "Web (8080)", 3000: "Web (3000)", 21: "FTP", 25: "Mail (SMTP)"}
+INTERNAL_IF = ("lo", "virbr", "docker", "br-", "veth", "vnet", "tailscale", "wg")  # Brücken für VMs/Container: nicht aus dem Heimnetz erreichbar
+SAFE_NAME = re.compile(r"[^\w .()+/-]")
+
+
+def internal_addresses():
+    p = run([BIN["ip"], "-j", "addr"], timeout=10)
+    out = set()
+    try:
+        for i in json.loads(p.stdout or "[]"):
+            if str(i.get("ifname", "")).startswith(INTERNAL_IF):
+                out |= {a.get("local") for a in i.get("addr_info", [])}
+    except ValueError:
+        pass
+    return out
+
+
+def in_hosts(src, hosts):
+    src = src.replace(" (v6)", "").split(" ")[0]
+    try:
+        net = ipaddress.ip_network(src, strict=False)
+    except ValueError:
+        return False
+    return any(net == ipaddress.ip_network(h) for h in hosts)
+
+
+def simple_rule(r, ports, proto, hosts):
+    if r["direction"] != "in" or r["action"] not in ("allow", "limit"):
+        return False
+    to = r["to"].replace(" (v6)", "").strip()
+    m = re.fullmatch(r"([\d,]+)(?:/(tcp|udp))?", to)
+    if not m:
+        return False
+    rproto = m.group(2)
+    if rproto and proto != "any" and rproto != proto:
+        return False
+    if not set(m.group(1).split(",")) <= {str(p) for p in ports}:
+        return False
+    frm = r["from"].replace(" (v6)", "").split(" ")[0]
+    return frm == "Anywhere" or in_hosts(frm, hosts)
+
+
+def exception_rule(r):
+    to = r["to"].replace(" (v6)", "").strip()
+    frm = r["from"].replace(" (v6)", "").split(" ")[0]
+    return (to == "Anywhere" and frm != "Anywhere") or " on " in to or r["direction"] != "in"
+
+
+def service_level(s, rules, cur, hosts):
+    if not cur["active"]:
+        return "open", True
+    editable, levels = True, set()
+    for port in s["portlist"]:
+        protos = ["tcp", "udp"] if s["proto"] == "any" else [s["proto"]]
+        for pr in protos:
+            cov = [r for r in rules if not r["v6"] and covers(rule_target(r), port, pr) and not exception_rule(r)]
+            if any(not simple_rule(r, s["portlist"], s["proto"], hosts) for r in cov):
+                editable = False
+            simple = [r for r in cov if simple_rule(r, s["portlist"], s["proto"], hosts)]
+            if any(r["from"].split(" ")[0] == "Anywhere" for r in simple):
+                levels.add("any")
+            elif simple:
+                levels.add("lan")
+            else:
+                levels.add("any" if cur["defaults"]["incoming"] == "allow" else "blocked")
+    if not editable:
+        return "custom", False
+    return (levels.pop() if len(levels) == 1 else "custom"), True
+
+
+def service_rules(s, rules):
+    protos = ["tcp", "udp"] if s["proto"] == "any" else [s["proto"]]
+    out = []
+    for r in rules:
+        if r["direction"] != "in" or r.get("twin_of"):
+            continue
+        target = rule_target(r)
+        if target != "all" and any(covers(target, port, pr) for port in s["portlist"] for pr in protos):
+            out.append(r["number"])
+    return out
+
+
+def cmd_services():
+    cur = state()
+    hosts = home_networks()
+    prot = protected()
+    ssh = {x["port"] for x in prot if x["what"] == "SSH"}
+    internal = internal_addresses()
+    listen = {}
+    for e in parse_ss(run([BIN["ss"], "-tulnpH"]).stdout):
+        if e["addresses"] and all(a in internal for a in e["addresses"]):
+            continue
+        listen[(e["port"], e["proto"])] = e
+    # Ports mit eigenen einfachen Regeln (auch wenn gerade kein Dienst lauscht: damit man sie wieder schließen kann)
+    # Portlisten (z. B. 8000,8001/tcp aus „Port freigeben“) bilden zusammen einen Dienst
+    ruled, multi = {}, {}
+    for r in cur["rules"]:
+        if r["v6"] or r["direction"] != "in" or r["action"] not in ("allow", "limit"):
+            continue
+        m = re.fullmatch(r"([\d,]+)(?:/(tcp|udp))?", r["to"].strip())
+        if m:
+            plist = sorted({int(x) for x in m.group(1).split(",") if x})
+            for port in plist:
+                for pr in ([m.group(2)] if m.group(2) else ["tcp", "udp"]):
+                    ruled.setdefault((port, pr), r["comment"])
+                    if len(plist) > 1:
+                        multi.setdefault((port, pr), ",".join(map(str, plist)))
+    groups = {}
+
+    def add(key, name, port, proto, procs=(), listening=True, comment=""):
+        g = groups.setdefault(key, {"key": key, "name": name, "portlist": [], "proto": proto, "procs": [], "listening": False, "comment": comment})
+        if port not in g["portlist"]:
+            g["portlist"].append(port)
+        g["procs"] += [p for p in procs if p not in g["procs"]]
+        g["listening"] |= listening
+        g["comment"] = g["comment"] or comment
+
+    for (port, proto) in sorted(set(listen) | set(ruled)):
+        e = listen.get((port, proto))
+        procs, listening, comment = (e["processes"] if e else []), bool(e), ruled.get((port, proto), "")
+        if port in ssh and proto == "tcp":
+            add("ssh", "SSH (Fernzugriff)", port, "tcp", procs, listening)
+        elif port in DASHBOARD and proto == "tcp":
+            add("web", "Dashboard", port, "tcp", procs, listening)
+        elif port in (139, 445) and proto == "tcp":
+            add("smb", "Samba (Netzwerkfreigaben)", port, "tcp", procs, listening)
+        elif port in (137, 138) and proto == "udp":
+            add("nmb", "Samba (Netzwerkumgebung)", port, "udp", procs, listening)
+        else:
+            key = multi.get((port, proto)) or f"{port}"
+            if key in groups:
+                g = groups[key]
+                if port not in g["portlist"]:
+                    g["portlist"].append(port)
+                if g["proto"] != proto:
+                    g["proto"] = "any"
+                g["procs"] += [p for p in procs if p not in g["procs"]]
+                g["listening"] |= listening
+                g["comment"] = g["comment"] or comment
+                continue
+            name = KNOWN.get(port) or comment or (procs[0] if procs else "") or f"Port {port}"
+            add(key, name, port, proto, procs, listening, comment)
+    out = []
+    for g in groups.values():
+        g["portlist"].sort()
+        g["ports"] = ",".join(map(str, g["portlist"]))
+        g["protected"] = any(x["port"] in g["portlist"] for x in prot)
+        g["level"], g["editable"] = service_level(g, cur["rules"], cur, hosts)
+        g["rules"] = service_rules(g, cur["rules"])
+        g["state"] = port_state(cur["rules"], cur["defaults"]["incoming"], cur["active"], g["portlist"][0], "tcp" if g["proto"] == "any" else g["proto"])
+        out.append(g)
+    order = {"ssh": 0, "web": 1, "smb": 2, "nmb": 3}
+    out.sort(key=lambda g: (order.get(g["key"], 9), g["portlist"][0]))
+    return {"active": cur["active"], "services": out, "hosts": hosts}
+
+
+def clean_ports(data):
+    ports = str(data.get("ports") or "").replace(" ", "")
+    proto = data.get("proto") or "any"
+    if proto not in ("tcp", "udp", "any"):
+        raise FwError("Ungültiges Protokoll")
+    if not re.fullmatch(r"\d{1,5}(,\d{1,5}){0,14}", ports):
+        raise FwError("Ungültiger Port (z. B. 8080, 80,443 oder 6000:6010)")
+    lst = sorted({int(x) for x in ports.split(",")})
+    if any(not 1 <= x <= 65535 for x in lst):
+        raise FwError("Ports müssen zwischen 1 und 65535 liegen (Bereiche aufsteigend)")
+    return lst, proto
+
+
+def cmd_access(data):
+    level = data.get("level")
+    if level not in ("blocked", "lan", "any"):
+        raise FwError("Ungültige Auswahl")
+    ports, proto = clean_ports(data)
+    name = SAFE_NAME.sub("", str(data.get("name") or "")).strip()[:40]
+    hosts = home_networks()
+    cur = state()
+    remove = [r for r in cur["rules"] if simple_rule(r, ports, proto, hosts)]
+    # neue Regeln: bei TCP+UDP je Port eine Regel (ufw verlangt für Portlisten ein Protokoll)
+    specs = [",".join(map(str, ports))] if proto != "any" else [str(p) for p in ports]
+    sources = {"lan": hosts, "any": ["any"], "blocked": []}[level]
+    new = [(spec, src) for src in sources for spec in specs]
+    deny = level == "blocked" and cur["defaults"]["incoming"] == "allow"
+    sim = [r for r in cur["rules"] if r not in remove]
+    sim += [{"number": 0, "to": spec + ("/" + proto if proto != "any" else ""), "action": "allow", "direction": "in",
+             "from": "Anywhere" if src == "any" else src, "comment": name, "v6": False} for spec, src in new]
+    if deny:
+        sim = [{"number": 0, "to": spec + ("/" + proto if proto != "any" else ""), "action": "deny", "direction": "in",
+                "from": "Anywhere", "comment": name, "v6": False} for spec in specs] + sim
+    risk = guard(data, new_rules=sim, cur=cur)
+    for n in sorted({r["number"] for r in remove}, reverse=True):
+        run([BIN["ufw"], "--force", "delete", str(n)], check=True)
+    for spec, src in new:
+        run(rule_args("allow", spec, proto, src, name), check=True)
+    if deny:
+        for spec in specs:
+            run(rule_args("deny", spec, proto, "any", name), check=True)
+    return {"message": "Zugriff geändert", "removed": len(remove), "added": len(new), "risk": risk}
+
+
+def main(argv):
+    import os
+    if os.geteuid() != 0:
+        return emit({"error": "Muss als root laufen (per sudo)"}, 1)
+    try:
+        with open(LOCK, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if argv == ["status"]:
+                return emit(cmd_status())
+            if argv == ["ports"]:
+                return emit(cmd_ports())
+            if argv == ["services"]:
+                return emit(cmd_services())
+            if len(argv) in (1, 2) and argv[0] == "log":
+                return emit(cmd_log(argv[1] if len(argv) == 2 and argv[1].isdigit() else 100))
+            cmds = {"add": cmd_add, "delete": cmd_delete, "enable": cmd_enable, "disable": cmd_disable,
+                    "default": cmd_default, "logging": cmd_logging, "access": cmd_access}
+            if len(argv) == 1 and argv[0] in cmds:
+                return emit(cmds[argv[0]](read_stdin()))
+            return emit({"error": "Ungültiger Aufruf"}, 2)
+    except FwError as e:
+        return emit({"error": str(e), **({"risk": e.risk} if e.risk else {})}, 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
