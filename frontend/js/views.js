@@ -1,18 +1,23 @@
 window.viewsMixin = () => {
+  const once = fn => async function (...a) { if (this.saving) return; this.saving = true; try { return await fn.apply(this, a) } finally { this.saving = false } }; // a second click must not send twice
   let fSeq = 0, fSearchSeq = 0;
+  const fScroll = new Map(); // folder -> scroll position, for the way back up
   let term, fit, ws; // bewusst ausserhalb des reaktiven State (xterm-Objekte nicht proxyen)
   let rfb; // noVNC-Verbindung der VM-Konsole (ebenfalls nicht reaktiv)
   const PAST = { start: '{n} gestartet', stop: '{n} gestoppt', restart: '{n} neu gestartet' };
   const STALE = () => T('Der Server läuft noch mit einer älteren Version dieser Funktion. Bitte im Projektordner „sudo ./install.sh“ ausführen (startet den Dienst neu).');
   const ACT = { login: 'Anmeldung', server_name: 'Servername geändert', shell: 'Web-Shell', service_start: 'Service starten', service_stop: 'Service stoppen', service_restart: 'Service neu starten', user_create: 'Benutzer angelegt', user_role: 'Rolle geändert', user_password: 'Passwort zurückgesetzt', user_delete: 'Benutzer gelöscht', service_enable: 'Autostart eingeschaltet', service_disable: 'Autostart ausgeschaltet', power_reboot: 'Neustart ausgelöst', power_poweroff: 'Herunterfahren ausgelöst', power_cancel: 'Geplante Aktion abgebrochen', vm_start: 'VM starten', vm_shutdown: 'VM herunterfahren', vm_reboot: 'VM neu starten', vm_destroy: 'VM hart ausschalten', 'vm_autostart-on': 'VM-Autostart einschalten', 'vm_autostart-off': 'VM-Autostart ausschalten', code_tunnel_start: 'Code-Tunnel starten', code_tunnel_stop: 'Code-Tunnel stoppen', code_tunnel_restart: 'Code-Tunnel neu starten', apt_update: 'APT-Paketlisten aktualisieren', apt_upgrade: 'Pakete aktualisieren', apt_install: 'Paket installieren', apt_remove: 'Paket entfernen', file_upload: 'Datei hochgeladen', file_download: 'Datei heruntergeladen', file_mkdir: 'Ordner angelegt', file_rename: 'Umbenannt', file_delete: 'Gelöscht', file_move: 'Verschoben', file_copy: 'Kopiert', share_set: 'Freigabe gespeichert', share_remove: 'Freigabe beendet', share_user_set: 'Freigabe-Passwort gesetzt', share_user_del: 'Freigabe-Benutzer entfernt', share_firewall: 'Firewall für Freigaben geöffnet', file_zip: 'ZIP heruntergeladen', link_create: 'Download-Link erstellt', link_delete: 'Download-Link gelöscht', link_download: 'Über Link heruntergeladen', drive_mount: 'Externes Laufwerk eingebunden', drive_eject: 'Externes Laufwerk ausgeworfen', file_create: 'Datei angelegt', file_edit: 'Datei bearbeitet', file_compress: 'Als ZIP komprimiert', file_extract: 'Archiv entpackt', fw_rule_add: 'Firewall-Regel angelegt', fw_rule_delete: 'Firewall-Regel gelöscht', fw_enable: 'Firewall eingeschaltet', fw_disable: 'Firewall ausgeschaltet', fw_default: 'Firewall-Standardregel geändert', fw_logging: 'Firewall-Protokollierung geändert', fw_access: 'Firewall: Zugriff geändert' };
-  return {
+  const mix = {
     svcs: null, busy: {}, users: null, audit: null, dlg: { kind: null }, f: {}, termState: 'idle', _poll: null,
     canOp() { return ['operator', 'admin'].includes(this.user?.role) },
     async api(path, method = 'GET', body, silent = false) {
-      const headers = { 'X-Lang': i18n.state.lang }; if (body) headers['Content-Type'] = 'application/json';
-      const r = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined }).catch(() => null);
-      if (!r) { if (!silent) this.toast(T('Server nicht erreichbar'), 'err'); return { ok: false, err: T('Server nicht erreichbar') } }
+      const headers = { 'X-Lang': i18n.state.lang }, ep = this._ep; if (body) headers['Content-Type'] = 'application/json';
+      if (!silent) this.net++;
+      const r = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined, signal: silent && method === 'GET' ? AbortSignal.timeout(60000) : undefined }).catch(() => null);
+      if (!r) { if (!silent) { this.net--; this.toast(T('Server nicht erreichbar'), 'err') } return { ok: false, err: T('Server nicht erreichbar') } }
       const data = await r.json().catch(() => ({}));
+      if (!silent) this.net--;
+      if (ep !== this._ep) return { ok: false, err: '', stale: true };
       if (r.status === 401) { this.sessionExpired(); return { ok: false, err: '' } }
       if (r.status === 404 && path.startsWith('/api/')) return { ok: false, data, err: STALE() };
       const d = data.detail;
@@ -21,15 +26,15 @@ window.viewsMixin = () => {
     onView(v) {
       clearInterval(this._poll); clearInterval(this._hpoll);
       if (!this.user) return; // nach dem Abmelden (drop() setzt den Hash zurück): keine Daten laden, keine Timer starten
-      if (v === 'overview') { this.loadHistory(); this._hpoll = setInterval(() => this.loadHistory(), 60000) }
-      if (v === 'services' || v === 'overview') { this.loadServices(); this._poll = setInterval(() => this.loadServices(), v === 'services' ? 5000 : 15000) }
-      if (v === 'power') { this.loadPower(); this._poll = setInterval(() => this.loadPower(), 15000) }
-      if (v === 'vms') { this.vmLoadAll(); this._poll = setInterval(() => { this.loadVms(); if (this.vmd.name && !this.vmd.busy) this.vmLoadInfo(true) }, 10000) } else if (this.vmc.name) this.closeConsole();
-      if (v === 'tunnel') { this.loadTunnel(); this._poll = setInterval(() => { if (!this.tunnelWait) this.loadTunnel() }, 5000) }
-      if (v === 'maintenance') { this.loadUpdates(); this.pollJob(); this._poll = setInterval(() => this.pollJob(), 1500) }
+      if (v === 'overview') { this.loadHistory(); this._hpoll = this.every(() => this.loadHistory(), 60000); clearTimeout(this._ovT); this._ovT = setTimeout(() => this.ovLate = true, 2000) }
+      if (v === 'services' || v === 'overview') { this.loadServices(); this._poll = this.every(() => this.loadServices(), v === 'services' ? 5000 : 15000) }
+      if (v === 'power') { this.loadPower(); this._poll = this.every(() => this.loadPower(), 15000) }
+      if (v === 'vms') { this.vmLoadAll(); this._poll = this.every(() => Promise.all([this.loadVms(), this.vmd.name && !this.vmd.busy && this.vmLoadInfo(true)]), 10000) } else if (this.vmc.name) this.closeConsole();
+      if (v === 'tunnel') { this.loadTunnel(); this._poll = this.every(() => this.tunnelWait || this.loadTunnel(), 5000) }
+      if (v === 'maintenance') { this.loadUpdates(); this.pollJob(); this._poll = this.every(() => this.pollJob(), 1500) }
       if (this.pop === 'ctx') this.pop = null;
       if (v === 'files') {
-        this.loadDrives(); this._poll = setInterval(() => this.loadDrives(), 5000);
+        this.loadDrives(); this._poll = this.every(() => this.loadDrives(), 5000);
         if (!this._ctxL) { this._ctxL = () => { if (this.pop === 'ctx' || this.sideMenu()) this.pop = null }; ['resize', 'blur'].forEach(n => addEventListener(n, this._ctxL)); addEventListener('scroll', this._ctxL, true) }
       }
       if (v === 'shares') this.loadShares();
@@ -44,12 +49,13 @@ window.viewsMixin = () => {
     fw: { st: null, svcs: null, log: null, err: '', busy: '', sel: null, logAll: false, open: { preset: 'jellyfin', port: '', proto: 'tcp', name: '', level: 'lan' },
       form: { action: 'allow', port: '', proto: 'tcp', source: 'lan', ip: '', comment: '' } },
     async loadFw() {
-      const [a, b] = await Promise.all([this.api('/api/firewall/status', 'GET', undefined, true), this.api('/api/firewall/services', 'GET', undefined, true)]);
+      this.loadFwLog();
+      const [a, b] = await Promise.all([this.get('/api/firewall/status', 'fw'), this.get('/api/firewall/services', 'fwsvc')]);
+      if (a.stale || b.stale) return;
       if (a.ok) { this.fw.st = a.data; this.fw.err = '' } else this.fw.err = a.err || T('Fehler');
       if (b.ok) this.fw.svcs = b.data.services; else if (a.ok) this.fw.err = b.err || T('Fehler');
-      if (a.ok) this.loadFwLog();
     },
-    async loadFwLog() { const r = await this.api('/api/firewall/log?n=100', 'GET', undefined, true); if (r.ok) this.fw.log = r.data; else if (r.err) this.toast(r.err, 'err') },
+    async loadFwLog() { const r = await this.get('/api/firewall/log?n=100', 'fwlog'); if (r.ok) this.fw.log = r.data; else if (r.err && this.fw.st) this.toast(r.err, 'err') },
     fwPorts(p) { const [a, b] = p.split('/'); return a.replace(/:/g, '–').replace(/,/g, ', ') + (b ? '/' + b.toUpperCase() : '') },
     fwSvcSub(sv) {
       const port = sv.name === 'Port ' + sv.ports ? (sv.proto === 'any' ? 'TCP + UDP' : sv.proto.toUpperCase()) : this.fwPorts(sv.ports + (sv.proto !== 'any' ? '/' + sv.proto : ''));
@@ -136,7 +142,7 @@ window.viewsMixin = () => {
     },
     confirmOk() { if (this.dlg.need && this.dlg.typed.trim().toLowerCase() !== this.dlg.need.toLowerCase()) return; const fn = this.dlg.fn; this.dlg = { kind: null }; fn() },
     sf: { q: '', mode: 'active' }, ON: ['active', 'activating', 'reloading'],
-    async loadServices() { const r = await this.api('/api/services', 'GET', undefined, true); if (r.ok) this.svcs = r.data },
+    async loadServices() { const r = await this.get('/api/services', 'services'); if (!r.ok) return; this.svcs = r.data; ['active', 'failed', 'fav', 'all'].forEach(m => this.setN('svc:' + m, this.count(m))) },
     match(s, m) { return m === 'all' || (m === 'fav' ? s.fav : m === 'failed' ? s.state === 'failed' : this.ON.includes(s.state)) },
     filtered() { const q = this.sf.q.trim().toLowerCase(); return (this.svcs || []).filter(s => this.match(s, this.sf.mode) && (!q || s.name.toLowerCase().includes(q) || (s.label || '').toLowerCase().includes(q))) },
     count(m) { return (this.svcs || []).filter(s => this.match(s, m)).length },
@@ -160,7 +166,11 @@ window.viewsMixin = () => {
     pwActs: () => [
       { k: 'reboot', title: T('Neustart'), icon: 'rotate-cw', btn: T('Neustarten'), plan: T('Neustart planen'), danger: false, text: T('Startet den Server neu. Alle Verbindungen brechen kurz ab, Dienste mit Autostart laufen danach von selbst wieder an.') },
       { k: 'poweroff', title: T('Herunterfahren'), icon: 'power', btn: T('Herunterfahren'), plan: T('Herunterfahren planen'), danger: true, text: T('Schaltet den Server komplett aus. Einschalten geht danach nur direkt am Gerät oder per Wake-on-LAN.') }],
-    async loadPower() { const r = await this.api('/api/power', 'GET', undefined, true); if (r.ok) this.power = r.data },
+    async loadPower() { const r = await this.get('/api/power', 'power'); if (r.ok) this.power = r.data },
+    pwReboot() {
+      if (!this.s?.power?.reboot_required) return T('Kein Neustart nötig.');
+      const p = this.power?.reboot_pkgs || []; return p.length ? T('Neustart erforderlich wegen {l}.', { l: p.join(', ') }) : T('Neustart erforderlich.');
+    },
     whenValue(k) { const p = this.pw[k]; return p.when === 'time' ? p.time : p.when },
     whenLabel(k) { const w = this.whenValue(k); return w === 'now' ? T('sofort') : w.startsWith('+') ? T('in {n} Min.', { n: w.slice(1) }) : T('um {t} Uhr', { t: w }) },
     powerAsk(a) {
@@ -194,13 +204,13 @@ window.viewsMixin = () => {
     },
     vms: null, vmBusy: {}, vmErr: '',
     async loadVms() {
-      const r = await this.api('/api/admin/vms', 'GET', undefined, true);
+      const r = await this.get('/api/admin/vms', 'vms');
       if (r.ok && r.data.ok) {
-        this.vms = r.data.domains; this.vmErr = '';
+        this.vms = r.data.domains; this.vmErr = ''; this._vmF = 0;
         const c = this.vmc.name && this.vms.find(d => d.name === this.vmc.name);
         if (c && c.state.toLowerCase() !== 'running' && rfb) { rfb.disconnect(); this.vmc.msg = T('Die VM läuft nicht mehr.') }
       }
-      else if (r.err !== '') this.vmErr = r.ok ? (r.data.error || r.data.detail || T('VM-Liste konnte nicht geladen werden')) : r.err;
+      else if (r.err !== '' && (!this.vms || ++this._vmF > 1)) this.vmErr = r.ok ? (r.data.error || r.data.detail || T('VM-Liste konnte nicht geladen werden')) : r.err;
     },
     vmc: { name: null, state: '', msg: '', scale: true, full: false },
     async openConsole(vm) {
@@ -233,9 +243,8 @@ window.viewsMixin = () => {
     consoleScale() { this.vmc.scale = !this.vmc.scale; if (rfb) rfb.scaleViewport = this.vmc.scale },
     vmStateLabel: st => ({ running: T('läuft'), 'shut off': T('ausgeschaltet'), paused: T('pausiert'), 'in shutdown': T('fährt herunter'), crashed: T('abgestürzt'), pmsuspended: 'Standby', idle: T('bereit') }[st.toLowerCase()] || st),
     vmIsRunning(vm) { return ['running', 'paused', 'in shutdown', 'pmsuspended'].includes(vm.state.toLowerCase()) },
-    vmStateCls(state) { return this.vmIsRunning({ state }) ? 'ok' : state.toLowerCase().includes('shut') ? '' : 'warn' },
     vmCores: n => n === 1 ? T('1 Kern') : T('{n} Kerne', { n }),
-    vmDot(state) { const s = state.toLowerCase(); return s === 'running' ? 'on' : s === 'shut off' ? '' : s === 'crashed' ? 'err' : 'mid' },
+    vmStateCls(state) { const s = state.toLowerCase(); return s === 'running' || s === 'shut off' ? '' : s === 'crashed' ? 'errtxt' : 'warntxt' },
     vmWhen(created) {
       const d = new Date(String(created || '').replace(' ', 'T').replace(/ ([+-]\d\d)(\d\d)$/, '$1:$2'));
       return isNaN(d) ? (created || '') : d.toLocaleString(i18n.locale(), { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -254,13 +263,13 @@ window.viewsMixin = () => {
       else if (r.err !== '') this.toast(r.ok ? (r.data.error || T('VM-Aktion fehlgeschlagen')) : r.err, 'err');
       this.loadVms();
     },
-    vmHost: null, vmIsos: null, vmDl: [], vmUp: null,
+    _vmF: 0, _vmInfo: {}, vmHost: null, vmIsos: null, vmDl: [], vmUp: null,
     vmd: { name: null, info: null, busy: '', cpus: 1, memGb: 1, snap: '', media: {} },
     vmLoadAll() { this.loadVms(); this.vmLoadHost(); this.vmLoadIsos(); this.vmLoadDl() },
-    async vmLoadHost() { const r = await this.api('/api/vm/host', 'GET', undefined, true); if (r.ok && r.data.ok) this.vmHost = r.data },
-    async vmLoadIsos() { const r = await this.api('/api/vm/isos', 'GET', undefined, true); if (r.ok && r.data.ok) this.vmIsos = r.data.isos },
+    async vmLoadHost() { const r = await this.get('/api/vm/host', 'vmhost'); if (r.ok && r.data.ok) this.vmHost = r.data; else if (r.ok) this.errs = { ...this.errs, vmhost: T('Fehler') } },
+    async vmLoadIsos() { const r = await this.get('/api/vm/isos', 'isos'); if (r.ok && r.data.ok) this.vmIsos = r.data.isos; else if (r.ok) this.errs = { ...this.errs, isos: r.data.error || T('Fehler') } },
     async vmLoadDl() {
-      const r = await this.api('/api/vm/isos/downloads', 'GET', undefined, true); if (!r.ok) return;
+      const r = await this.get('/api/vm/isos/downloads', 'isodl'); if (!r.ok) return;
       const before = this.vmDl.filter(d => d.state === 'running').map(d => d.id);
       this.vmDl = r.data.downloads.sort((a, b) => b.started - a.started);
       for (const d of this.vmDl) if (before.includes(d.id) && d.state !== 'running') {
@@ -280,7 +289,9 @@ window.viewsMixin = () => {
     },
     async vmOpen(vm) {
       if (this.vmd.name === vm.name) { this.vmd.name = null; return }
-      Object.assign(this.vmd, { name: vm.name, info: null, busy: '', snap: '', media: {} });
+      const i = this._vmInfo[vm.name] || null; // known details at once, fresh ones as soon as they are here
+      Object.assign(this.vmd, { name: vm.name, info: i?.state === vm.state ? i : null, busy: '', snap: '', media: {} });
+      if (this.vmd.info) { this.vmd.cpus = i.cpus; this.vmd.memGb = this.vmGb(i.memory_mb); return this.vmLoadInfo(true) }
       await this.vmLoadInfo();
       this.$nextTick(() => document.querySelector('.item.open')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
     },
@@ -289,9 +300,9 @@ window.viewsMixin = () => {
       const r = await this.api(`/api/vm/${encodeURIComponent(name)}/info`, 'GET', undefined, true);
       if (this.vmd.name !== name) return;
       if (r.ok && r.data.ok) {
-        const i = this.vmd.info = r.data;
+        const i = this.vmd.info = this._vmInfo[name] = r.data;
         if (!keepForm) { this.vmd.cpus = i.cpus; this.vmd.memGb = this.vmGb(i.memory_mb) }
-      } else if (r.err !== '') { this.toast(r.ok ? r.data.error : r.err, 'err'); this.vmd.name = null }
+      } else if (r.err !== '' && !(keepForm && !r.status)) { this.toast(r.ok ? r.data.error : r.err, 'err'); this.vmd.name = null }
     },
     vmOff() { return this.vmd.info?.state === 'shut off' },
     async vmPost(path, body, busy, okMsg) {
@@ -433,12 +444,12 @@ window.viewsMixin = () => {
       const u = this.vmUp;
       if (u) out.push({ key: 'up', name: u.name, target: u.target, running: true, pct: u.total ? Math.floor(u.loaded / u.total * 100) : null, label: T('wird hochgeladen · {a} von {b}', { a: this.bytes(u.loaded), b: this.bytes(u.total) }), cancel: () => this.vmIsoCancel() });
       for (const m of this.vmImp) out.push({ key: 'imp' + m.id, name: m.name, target: m.target, running: m.state === 'run', pct: m.pct, error: m.error,
-        label: m.state === 'run' ? T('wird vom Server kopiert') : '', badge: { done: T('fertig'), error: T('Fehler'), cancelled: T('abgebrochen') }[m.state], cls: { done: 'ok', error: 'err', cancelled: 'warn' }[m.state],
+        label: m.state === 'run' ? T('wird vom Server kopiert') : '', badge: { done: T('fertig'), error: T('Fehler'), cancelled: T('abgebrochen') }[m.state], cls: { done: 'plain', error: 'err', cancelled: 'plain' }[m.state],
         cancel: () => this.api(`/api/files/jobs/${m.id}/cancel`, 'POST', undefined, true) });
       for (const d of this.vmDl) if (d.state === 'running' || recent(d.finished)) out.push({ key: 'dl' + d.id, name: d.name, target: (this.vmHost?.iso_dir || '/var/lib/libvirt/iso') + '/' + d.name,
         running: d.state === 'running', pct: d.total ? Math.floor(d.done / d.total * 100) : null, error: d.error && d.state !== 'cancelled' ? d.error : '',
         label: d.state === 'running' ? T('wird heruntergeladen · {a}', { a: this.bytes(d.done) + (d.total ? ' / ' + this.bytes(d.total) : '') }) : '',
-        badge: { done: T('fertig'), error: T('Fehler'), cancelled: T('abgebrochen') }[d.state], cls: { done: 'ok', error: 'err', cancelled: 'warn' }[d.state], cancel: () => this.vmDlCancel(d) });
+        badge: { done: T('fertig'), error: T('Fehler'), cancelled: T('abgebrochen') }[d.state], cls: { done: 'plain', error: 'err', cancelled: 'plain' }[d.state], cancel: () => this.vmDlCancel(d) });
       return out;
     },
     vmDlOpen() {
@@ -460,15 +471,15 @@ window.viewsMixin = () => {
         this.vmLoadIsos();
       }, '', true);
     },
-    tunnel: null, tunnelBusy: false, tunnelErr: '', tunnelWait: '', _tw: 0,
+    tunnel: null, tunnelBusy: false, tunnelErr: '', tunnelWait: '', _tw: 0, _twF: 0,
     async loadTunnel() {
-      const r = await this.api('/api/admin/tunnel', 'GET', undefined, true);
-      if (r.ok && r.data.ok) { this.tunnel = r.data; this.tunnelErr = '' }
-      else if (r.err !== '') this.tunnelErr = r.ok ? (r.data.error || r.data.detail || T('VS Code Tunnel-Status konnte nicht geladen werden')) : r.err;
+      const r = await this.get('/api/admin/tunnel', 'tunnel');
+      if (r.ok && r.data.ok) { this.tunnel = r.data; this.tunnelErr = ''; this._twF = 0 }
+      else if (r.err !== '' && (!this.tunnel || ++this._twF > 1)) this.tunnelErr = r.ok ? (r.data.error || r.data.detail || T('VS Code Tunnel-Status konnte nicht geladen werden')) : r.err;
     },
     tunnelBadge() {
-      return { connected: { cls: 'ok', text: T('Verbunden') }, connecting: { cls: 'warn', text: T('Verbinde …'), spin: true }, login: { cls: 'warn', text: T('Anmeldung nötig') },
-        disconnected: { cls: 'err', text: T('Getrennt') }, stopped: { cls: '', text: T('Gestoppt') } }[this.tunnel?.state] || { cls: '', text: '–' };
+      return { connected: { cls: 'plain', text: T('Verbunden') }, connecting: { cls: 'warn', text: T('Verbinde …'), spin: true }, login: { cls: 'warn', text: T('Anmeldung nötig') },
+        disconnected: { cls: 'err', text: T('Getrennt') }, stopped: { cls: 'plain', text: T('Gestoppt') } }[this.tunnel?.state] || { cls: '', text: '–' };
     },
     tunnelAge: s => s < 90 ? `${s} s` : s < 5400 ? `${Math.round(s / 60)} min` : s < 172800 ? `${(s / 3600).toFixed(1)} h` : T('{n} Tagen', { n: Math.round(s / 86400) }),
     askTunnel(action) {
@@ -501,7 +512,7 @@ window.viewsMixin = () => {
       else if (this.view === 'tunnel') this.toast(T(action === 'stop' ? 'Der Tunnel läuft noch' : 'Keine Verbindung zustande gekommen, Details unter „Letzte Meldungen“'), 'err');
     },
     maintTab: 'updates', updates: null, updErr: '', updMap: {}, upQ: '', upLimit: 20,
-    job: null, jobLines: [], jobCursor: 0, jobLog: false, jobHidden: 0, _jobId: 0, _jobBusy: false,
+    job: null, jobKnown: false, jobLines: [], jobCursor: 0, jobLog: false, jobHidden: 0, _jobId: 0, _jobBusy: false,
     pk: { q: '', scope: 'all', names: false, limit: 20, sort: 'rel', res: null, total: 0, busy: false, err: '', sel: '', info: null, infoBusy: false, infoErr: '', prev: '' },
     ago(ts) {
       const d = Math.max(0, Date.now() / 1000 - ts);
@@ -512,9 +523,9 @@ window.viewsMixin = () => {
     },
     fmtDur(sec) { if (sec == null) return ''; return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')} min` },
     async loadUpdates() {
-      const r = await this.api('/api/admin/maintenance/updates', 'GET', undefined, true);
+      const r = await this.get('/api/admin/maintenance/updates', 'updates');
       if (r.ok && r.data.ok && !Array.isArray(r.data.items)) this.updErr = STALE();
-      else if (r.ok && r.data.ok) { this.updates = r.data; this.updErr = ''; this.updMap = Object.fromEntries(r.data.items.map(i => [i.name, i])) }
+      else if (r.ok && r.data.ok) { this.updates = r.data; this.setN('upd', r.data.count); this.updErr = ''; this.updMap = Object.fromEntries(r.data.items.map(i => [i.name, i])) }
       else if (r.err !== '') this.updErr = r.ok ? (r.data.error || r.data.detail || T('Updates konnten nicht gelesen werden')) : r.err;
     },
     upAll() { const q = this.upQ.trim().toLowerCase(); return (this.updates?.items || []).filter(u => !q || u.name.includes(q)) },
@@ -523,7 +534,7 @@ window.viewsMixin = () => {
     upSub() {
       const u = this.updates; if (!u) return '';
       const p = [];
-      if (u.count && u.security) p.push(T('{n} davon Sicherheitsupdates', { n: u.security }));
+      if (u.count && u.security) p.push(u.security === 1 ? T('1 Sicherheitsupdate') : T('{n} Sicherheitsupdates', { n: u.security }));
       p.push(u.lists_updated ? T('Paketliste zuletzt aktualisiert {t}', { t: this.ago(u.lists_updated) }) : T('Paketliste wurde noch nie aktualisiert'));
       return p.join(' · ') + (this.upStale() ? T(' · bitte zuerst die Paketliste aktualisieren') : '');
     },
@@ -546,6 +557,8 @@ window.viewsMixin = () => {
       this._jobBusy = true;
       try {
         const r = await this.api(`/api/admin/maintenance/job?since=${this.jobCursor}`, 'GET', undefined, true);
+        if (r.stale) return;
+        this.jobKnown = true;
         if (!(r.ok && r.data.ok)) return;
         const j = r.data.job;
         if (!j) { this.job = null; return }
@@ -594,13 +607,13 @@ window.viewsMixin = () => {
       if (me < cur) return 'done';
       return me === cur ? (j.status === 'error' ? 'fail' : 'active') : 'todo';
     },
-    setScope(s) { this.pk.scope = s; this.pk.res = null; this.pk.err = ''; if (s === 'installed' || this.pk.q.trim()) this.searchPackages() },
+    setScope(s) { this._pkN = (this._pkN || 0) + 1; this.pk.busy = false; this.pk.scope = s; this.pk.res = null; this.pk.err = ''; if (s === 'installed' || this.pk.q.trim()) this.searchPackages() },
     async searchPackages(keep = false) {
       const p = this.pk, q = p.q.trim();
-      if (p.busy) return;
       if (!q && p.scope !== 'installed') { p.err = T('Bitte einen Suchbegriff eingeben.'); return }
-      p.busy = true; p.err = '';
+      const n = this._pkN = (this._pkN || 0) + 1; p.busy = true; p.err = '';
       const r = await this.api('/api/admin/maintenance/find', 'POST', { mode: p.scope === 'installed' ? 'installed' : (p.names ? 'names' : 'all'), query: q });
+      if (n !== this._pkN) return;
       p.busy = false;
       if (r.ok && r.data.ok) {
         p.res = r.data.results; p.total = r.data.total;
@@ -615,15 +628,15 @@ window.viewsMixin = () => {
       const shown = this.pkRows().length;
       return T('{a} von {b} Treffern', { a: shown, b: p.total }) + (p.total > (p.res?.length || 0) ? T(' (nur die {n} relevantesten geladen, bitte Suche eingrenzen)', { n: p.res.length }) : '');
     },
-    pkBadge(r) { return this.updMap[r.name] ? { cls: 'warn', text: T('Update verfügbar') } : r.installed ? { cls: 'ok', text: T('Installiert') } : { cls: '', text: T('Nicht installiert') } },
+    pkBadge(r) { return this.updMap[r.name] ? { cls: 'warn', text: T('Update verfügbar') } : r.installed ? { cls: 'plain', text: T('Installiert') } : { cls: 'plain', text: T('Nicht installiert') } },
     pkState(i) { return !i ? 'none' : this.updMap[i.name] ? 'update' : i.installed_version ? 'installed' : 'none' },
     async openPackage(name, silent = false) {
       const p = this.pk; p.sel = name; this.maintTab = 'packages';
-      if (!silent) { p.info = null; p.infoErr = ''; p.infoBusy = true }
+      if (!silent) { p.infoErr = ''; p.infoBusy = true }
       const r = await this.api('/api/admin/maintenance/package', 'POST', { package: name });
       if (p.sel !== name) return;
       p.infoBusy = false;
-      if (r.ok && r.data.ok) { p.info = r.data; p.infoErr = '' } else if (r.err !== '') p.infoErr = r.ok ? (r.data.error || r.data.detail || T('Details nicht verfügbar')) : r.err;
+      if (r.ok && r.data.ok) { p.info = r.data; p.infoErr = '' } else if (r.err !== '') { p.info = null; p.infoErr = r.ok ? (r.data.error || r.data.detail || T('Details nicht verfügbar')) : r.err }
       if (!silent) this.$nextTick(() => document.getElementById('pk-detail')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
     },
     previewText(d, action) {
@@ -650,7 +663,6 @@ window.viewsMixin = () => {
     },
     pf: { q: '', user: '', sort: 'cpu', dir: -1, n: 10 },
     procMinH() { return 40 + Math.min(this.pf.n, (this.s?.procs || []).length) * 40 },
-    coreCols: n => n <= 16 ? n : Math.ceil(n / 2),
     procUsers() { return [...new Set((this.s?.procs || []).map(p => p.user))].filter(Boolean).sort() },
     sortBy(k) { this.pf.dir = this.pf.sort === k ? -this.pf.dir : (k === 'name' || k === 'user' ? 1 : -1); this.pf.sort = k },
     procRows() {
@@ -669,7 +681,7 @@ window.viewsMixin = () => {
     },
     short: s => s.name.replace(/\.service$/, ''),
     stateLabel: s => { const l = { active: 'aktiv', failed: 'fehlgeschlagen', inactive: 'inaktiv', activating: 'startet …', deactivating: 'stoppt …', 'not-found': 'nicht gefunden' }[s]; return l ? T(l) : s },
-    stateCls: s => ({ active: 'ok', failed: 'err', activating: 'warn', deactivating: 'warn' }[s] || ''),
+    stateCls: s => ({ failed: 'err', activating: 'warn', deactivating: 'warn' }[s] || 'plain'),
     svcAction(s, a) {
       if (a === 'stop') return this.ask(T('„{n}“ stoppen?', { n: this.short(s) }), T('Der Dienst {n} wird beendet.', { n: s.name }), T('Stoppen'), () => this.runSvc(s, a), '', true);
       this.runSvc(s, a);
@@ -695,13 +707,15 @@ window.viewsMixin = () => {
     fReset() { this.txReset(); this.fs = this.fsNew(); this.shr = this.shrNew() },
     async fLoad(path, silent = false) {
       if (!this.fs) this.fs = this.fsNew();
-      const f = this.fs, seq = ++fSeq;
+      const f = this.fs, seq = ++fSeq; f.want = path || ''; f.busy = !silent;
       const r = await this.api(`/api/files/list?path=${encodeURIComponent(path || '')}${f.hidden ? '&hidden=true' : ''}`, 'GET', undefined, true);
-      if (seq !== fSeq) return;
+      if (seq !== fSeq || f !== this.fs) return;
+      f.busy = false;
       if (r.ok) {
+        const from = f.path; if (f.data && from !== r.data.path) fScroll.set(from, scrollY);
         const had = f.path !== r.data.path; f.data = r.data; f.path = r.data.path; f.err = '';
-        if (had) { f.sel = {}; f.q = ''; f.found = null } else if (this.fDeep()) this.fSearch(); if (!had) { const have = new Set(r.data.entries.map(e => e.path)); f.sel = Object.fromEntries(Object.entries(f.sel).filter(([k]) => have.has(k))) }
-      } else if (r.err !== '') { f.err = r.err; if (!silent) f.data = null }
+        if (had) { const y = from.startsWith(f.path === '/' ? '/' : f.path + '/') ? fScroll.get(f.path) || 0 : 0; this.$nextTick(() => scrollTo(0, y)); f.sel = {}; f.q = ''; f.found = null } else if (this.fDeep()) this.fSearch(); if (!had) { const have = new Set(r.data.entries.map(e => e.path)); f.sel = Object.fromEntries(Object.entries(f.sel).filter(([k]) => have.has(k))) }
+      } else if (r.err !== '') { f.err = r.err; if (!silent && r.status) f.data = null } // no answer at all: keep showing the last folder
     },
     fGo(path) { const h = '#/files/' + encodeURIComponent(path === '' ? '~' : path); if (location.hash === h) this.fLoad(path === '~' ? '' : path); else location.hash = h },
     crumbs() {
@@ -766,6 +780,7 @@ window.viewsMixin = () => {
         const r = await fetch(cur.url, { headers: { Range: 'bytes=0-262143' } }).catch(() => null);
         if (this.dlg !== cur) return;
         this.dlg.text = (r && r.ok ? await r.text() : T('Vorschau nicht verfügbar.')) + (r && r.ok && e.size > 262144 ? T('\n\n… (nur die ersten 256 KB)') : '');
+        this.dlg.loaded = true;
       }
     },
     fNewFolder() { this.f = { name: '' }; this.dlg = { kind: 'name', title: T('Neuer Ordner'), label: T('Name des Ordners'), ok: T('Anlegen'), run: 'mkdir' }; this.focusDlg() },
@@ -844,7 +859,8 @@ window.viewsMixin = () => {
     },
     ed: { path: '', name: '', text: '', orig: '', mtime: null, busy: false, conflict: false, askClose: false, ro: false },
     async fEdit(e) {
-      const r = await this.api('/api/files/text?path=' + encodeURIComponent(e.path));
+      const t = setTimeout(() => this.fs.opening = e.path, 150), r = await this.api('/api/files/text?path=' + encodeURIComponent(e.path));
+      clearTimeout(t); this.fs.opening = '';
       if (!r.ok) { if (r.err !== '') this.toast(r.err, 'err'); return }
       this.ed = { path: e.path, name: e.name, text: r.data.text, orig: r.data.text, mtime: r.data.mtime_ns, busy: false, conflict: false, askClose: false, ro: !r.data.writable };
       this.dlg = { kind: 'edit' };
@@ -878,9 +894,10 @@ window.viewsMixin = () => {
       this.dlg = { kind: 'pick' }; this.pickGo(this.fs.path);
     },
     async pickGo(path) {
-      this.fpk.busy = true; this.fpk.err = '';
+      const p = this.fpk, n = p.n = (p.n || 0) + 1; p.busy = true; p.err = '';
       const r = await this.api('/api/files/list?path=' + encodeURIComponent(path), 'GET', undefined, true);
-      this.fpk.busy = false;
+      if (this.fpk !== p || p.n !== n) return;
+      p.busy = false;
       if (!r.ok) { this.fpk.err = r.err; return }
       this.fpk.path = r.data.path; this.fpk.root = r.data.root; this.fpk.writable = r.data.writable; this.fpk.multi = r.data.multi;
       this.fpk.dirs = (r.data.entries || []).filter(e => e.dir).sort((a, b) => a.name.localeCompare(b.name, 'de', { numeric: true, sensitivity: 'base' }));
@@ -1043,8 +1060,8 @@ window.viewsMixin = () => {
       if (!this.fs.data?.root || !this.fs.data.writable) return this.toast(T('In diesen Ordner kann nicht hochgeladen werden.'), 'err');
       this.txAddUpload(list, this.fs.path);
     },
-    hx: { range: '24h', data: null, table: false, hover: null },
-    async loadHistory() { const r = await this.api('/api/system/history?range=' + this.hx.range, 'GET', undefined, true); if (r.ok) this.hx.data = r.data },
+    hx: { range: '24h', shown: '24h', data: null, table: false, hover: null },
+    async loadHistory() { const h = this.hx, want = h.range, r = await this.get('/api/system/history?range=' + want, 'history'); if (r.ok) { h.data = r.data; h.shown = want; h.hover = null } else if (r.err && h.data && h.shown !== want) { h.range = h.shown; this.toast(r.err, 'err') } },
     hxRange(r) { this.hx.range = r; this.hx.hover = null; this.loadHistory() },
     hxCharts() {
       const pct = v => v.toFixed(0) + ' %', deg = v => v.toFixed(0) + ' °C';
@@ -1064,23 +1081,23 @@ window.viewsMixin = () => {
       const e = 10 ** Math.floor(Math.log10(m * 1.1)), f = m * 1.1 / e;
       return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * e;
     },
-    hxPath(c, s, area) {
+    hxPath(c, s) {
       const P = this.hxPts(), n = P.length, max = this.hxMax(c), W = 600, H = 160; if (n < 2) return '';
       const segs = []; let cur = [];
       P.forEach((p, k) => { const v = p[s.i]; if (v == null) { if (cur.length) segs.push(cur); cur = []; return } cur.push([k * W / (n - 1), H - Math.min(v / max, 1) * (H - 8)]) });
       if (cur.length) segs.push(cur);
       return segs.map(g => {
         const line = 'M' + g.map(([x, y]) => x.toFixed(1) + ',' + y.toFixed(1)).join(' L');
-        return area ? `${line} L${g[g.length - 1][0].toFixed(1)},${H} L${g[0][0].toFixed(1)},${H} Z` : (g.length === 1 ? line + ` l0.1,0` : line);
+        return g.length === 1 ? line + ' l0.1,0' : line;
       }).join(' ');
     },
     hxTime(ts, long) {
-      const d = new Date(ts * 1000), r = this.hx.range;
+      const d = new Date(ts * 1000), r = this.hx.shown;
       return d.toLocaleString(i18n.locale(), r === '7d' || long ? { weekday: 'short', hour: '2-digit', minute: '2-digit' } : { hour: '2-digit', minute: '2-digit' });
     },
     hxTicks() {
       const P = this.hxPts(), n = P.length; if (n < 2) return [];
-      const t0 = P[0][0], t1 = P[n - 1][0], r = this.hx.range, out = [];
+      const t0 = P[0][0], t1 = P[n - 1][0], r = this.hx.shown, out = [];
       const d = new Date(t0 * 1000); d.setSeconds(0, 0);
       if (r === '7d') { d.setHours(0, 0); d.setDate(d.getDate() + 1) }
       else { const st = r === '1h' ? 15 : 360, mins = d.getHours() * 60 + d.getMinutes(); d.setHours(0, Math.ceil(mins / st) * st) }
@@ -1102,10 +1119,10 @@ window.viewsMixin = () => {
     hxSummary(c) {
       const v = this.hxPts().map(p => p[c.series[0].i]).filter(x => x != null); if (!v.length) return c.title;
       const avg = v.reduce((a, b) => a + b, 0) / v.length;
-      return T('{t}, {r}: Durchschnitt {a}, Höchstwert {m}', { t: c.series[0].label, r: { '1h': T('letzte Stunde'), '24h': T('letzte 24 Stunden'), '7d': T('letzte 7 Tage') }[this.hx.range], a: c.fmt(avg), m: c.fmt(Math.max(...v)) });
+      return T('{t}, {r}: Durchschnitt {a}, Höchstwert {m}', { t: c.series[0].label, r: { '1h': T('letzte Stunde'), '24h': T('letzte 24 Stunden'), '7d': T('letzte 7 Tage') }[this.hx.shown], a: c.fmt(avg), m: c.fmt(Math.max(...v)) });
     },
     drv: { list: null, busy: {}, loading: false },
-    async loadDrives() { if (!this.feat('drives')) { this.drv.list = []; return } const r = await this.api('/api/drives', 'GET', undefined, true); this.drv.list = r.ok ? r.data.drives : null },
+    async loadDrives() { if (!this.feat('drives')) { this.drv.list = []; return } const r = await this.get('/api/drives', 'drives'); if (r.ok) this.drv.list = r.data.drives },
     async driveRefresh() {
       if (this.drv.loading) return;
       this.drv.loading = true;
@@ -1151,18 +1168,21 @@ window.viewsMixin = () => {
     shr: { list: null, status: null, addr: null, err: '', links: null, sel: null },
     async loadShares() {
       this.loadLinks();
-      const [a, b] = await Promise.all([this.api('/api/shares', 'GET', undefined, true), this.api('/api/shares/status', 'GET', undefined, true)]);
+      const [a, b] = await Promise.all([this.get('/api/shares', 'shares'), this.get('/api/shares/status', 'shrst')]);
+      if (a.stale || b.stale) return;
       if (a.ok) { this.shr.list = a.data.shares; this.shr.addr = a.data.addresses; }
-      if (b.ok) { this.shr.status = b.data; this.shr.err = '' } else if (b.err !== '') this.shr.err = b.err;
+      if (b.ok && (a.ok || this.shr.list)) this.shr.status = b.data;
+      this.shr.err = a.err && !a.ok ? a.err : b.ok ? '' : b.err;
     },
     async openFirewall() { const r = await this.api('/api/shares/firewall', 'POST'); if (r.ok) { this.toast(r.data.message); this.loadShares() } else if (r.err !== '') this.toast(r.err, 'err') },
-    async loadLinks() { const r = await this.api('/api/links', 'GET', undefined, true); if (r.ok) this.shr.links = r.data },
+    async loadLinks() { const r = await this.get('/api/links', 'links'); if (r.ok) this.shr.links = r.data },
     linkUrl: l => `${location.origin}/s/${l.token}`,
     linkInfo(l) { return (l.expires ? T('Gültig bis {d}.', { d: this.fDate(l.expires) }) : T('Unbegrenzt gültig.')) + (l.protected ? T(' Mit Passwort geschützt.') : '') },
     linkShow(l) { this.f = { url: this.linkUrl(l), title: l.name, info: this.linkInfo(l) }; this.dlg = { kind: 'link' }; this.focusDlg() },
     qrLocal: () => /^(localhost|127\.|\[::1\])/.test(location.hostname),
     qrPath(url) {
-      if (!url || typeof qrcode === 'undefined') return null;
+      if (!this.qrReady && typeof qrcode === 'undefined') { this.lib('qrcode.js').then(() => this.qrReady = true).catch(() => { }); return null }
+      if (!url) return null;
       if (this._qr?.url === url) return this._qr;
       const q = qrcode(0, 'M'); q.addData(url); q.make();
       const n = q.getModuleCount(), edge = 4; let d = '';
@@ -1191,15 +1211,15 @@ window.viewsMixin = () => {
     shrWho: s => s.access === 'guest' ? T('Jeder, nur lesen') : T(s.writable ? '{n}, lesen und schreiben' : '{n}, nur lesen', { n: s.users.join(', ') }),
     shrHealth() {
       const st = this.shr.status, l = this.shr.list || []; if (!st) return {};
-      if (!st.installed) return { dot: 'err', text: T('Samba fehlt'), note: T('Im Projektordner „sudo ./install.sh“ ausführen.') };
-      if (!st.active) return l.length ? { dot: 'err', text: T('Samba läuft nicht'), note: T('Mit „sudo systemctl status smbd“ prüfen oder „sudo ./install.sh“ erneut ausführen.') }
-        : { dot: '', text: T('Freigaben sind aus'), note: T('Startet mit der ersten Freigabe.') };
-      if (!st.port445) return { dot: 'err', text: T('Samba antwortet nicht auf Port 445'), note: T('Mit „sudo systemctl restart smbd“ neu starten.') };
-      if (st.ufw?.active && !st.ufw.allows) return { dot: 'mid', text: T('Die Firewall blockiert Freigaben'), fix: true };
-      if (st.map_to_guest.toLowerCase() !== 'bad user' && l.some(s => s.access === 'guest')) return { dot: 'mid', text: T('Freigaben ohne Passwort funktionieren nicht'), note: T('In der smb.conf fehlt „map to guest = Bad User“.') };
-      return { dot: 'on', text: T('Freigaben sind an'), note: T('Nur aus dem Heimnetz erreichbar') };
+      if (!st.installed) return { cls: 'errtxt', text: T('Samba fehlt'), note: T('Im Projektordner „sudo ./install.sh“ ausführen.') };
+      if (!st.active) return l.length ? { cls: 'errtxt', text: T('Samba läuft nicht'), note: T('Mit „sudo systemctl status smbd“ prüfen oder „sudo ./install.sh“ erneut ausführen.') }
+        : { text: T('Freigaben sind aus'), note: T('Startet mit der ersten Freigabe.') };
+      if (!st.port445) return { cls: 'errtxt', text: T('Samba antwortet nicht auf Port 445'), note: T('Mit „sudo systemctl restart smbd“ neu starten.') };
+      if (st.ufw?.active && !st.ufw.allows) return { cls: 'warntxt', text: T('Die Firewall blockiert Freigaben'), fix: true };
+      if (st.map_to_guest.toLowerCase() !== 'bad user' && l.some(s => s.access === 'guest')) return { cls: 'warntxt', text: T('Freigaben ohne Passwort funktionieren nicht'), note: T('In der smb.conf fehlt „map to guest = Bad User“.') };
+      return { text: T('Freigaben sind an'), note: T('Nur aus dem Heimnetz erreichbar') };
     },
-    async copy(t) { try { await navigator.clipboard.writeText(t); this.toast(T('Adresse kopiert')) } catch { this.toast(T('Kopieren nicht möglich, bitte von Hand markieren'), 'err') } },
+    async copy(t) { try { await navigator.clipboard.writeText(t); this.toast(T('Kopiert')) } catch { this.toast(T('Kopieren nicht möglich, bitte von Hand markieren'), 'err') } },
     shareName: n => n.replace(/[^A-Za-z0-9_.-]+/g, '_').replace(/^[^A-Za-z0-9]+/, '').slice(0, 32) || 'Freigabe',
     shareForm(o) { return { existing: '', name: '', path: '', access: 'users', writable: false, users: [], comment: '', done: false, busy: false, named: false, pick: false, dirs: [], dirsOf: null, hint: '', open: false, act: -1, hours: 24, password: '', url: '', info: '', ...o } },
     shareDlg(o) {
@@ -1293,7 +1313,7 @@ window.viewsMixin = () => {
         if (r.ok) { this.toast(T('{n} entfernt', { n: u })); this.loadShares() } else if (r.err !== '') this.toast(r.err, 'err');
       }, '', true);
     },
-    async loadUsers() { const r = await this.api('/api/users'); if (r.ok) this.users = r.data },
+    async loadUsers() { const r = await this.get('/api/users', 'users'); if (r.ok) this.users = r.data; else if (r.err && this.users) this.toast(r.err, 'err') },
     openUser() { this.f = { username: '', password: '', role: 'viewer' }; this.dlg = { kind: 'user' }; this.focusDlg() },
     async saveUser() {
       const r = await this.api('/api/users', 'POST', this.f);
@@ -1315,10 +1335,10 @@ window.viewsMixin = () => {
         this.toast(r.ok ? T('{n} gelöscht', { n: u.username }) : r.err, r.ok ? 'ok' : 'err'); this.loadUsers();
       }, '', true);
     },
-    async loadAudit() { const r = await this.api('/api/audit?limit=200'); if (r.ok) this.audit = r.data },
+    async loadAudit() { const r = await this.get('/api/audit?limit=200', 'audit'); if (r.ok) this.audit = r.data; else if (r.err && this.audit) this.toast(r.err, 'err') },
     actLabel: a => ACT[a] ? T(ACT[a]) : a,
     resLabel: r => { const l = { gestartet: 'gestartet', beendet: 'beendet', fehler: 'Fehler', fehlgeschlagen: 'fehlgeschlagen', abgelehnt: 'abgelehnt', blockiert: 'blockiert' }[r]; return l ? T(l) : r },
-    resCls: r => r === 'ok' ? 'ok' : ['fehlgeschlagen', 'fehler', 'abgelehnt', 'blockiert'].includes(r) ? 'err' : '',
+    resCls: r => ['fehlgeschlagen', 'fehler', 'abgelehnt', 'blockiert'].includes(r) ? 'err' : 'plain',
     termTheme() {
       return this.theme === 'dark' ? { background: '#09090b', foreground: '#fafafa', cursor: '#fafafa', cursorAccent: '#09090b', selectionBackground: '#3f3f46' }
         : { background: '#ffffff', foreground: '#09090b', cursor: '#18181b', cursorAccent: '#ffffff', selectionBackground: '#e4e4e7' };
@@ -1327,11 +1347,13 @@ window.viewsMixin = () => {
     setTermTheme() { if (term) term.options.theme = this.termTheme() },
     termRefit() { if (term && fit) { fit.fit(); term.focus() } },
     termSize(d) { this.termFont = Math.min(20, Math.max(11, this.termFont + d)); localStorage.setItem('termFont', this.termFont); if (term) { term.options.fontSize = this.termFont; this.termRefit() } },
-    termUsers: [], termUser: '', termTyped: false,
+    termUsers: [], termUser: '', termTyped: false, termErr: '',
     async openTerm() {
-      const r = await this.api('/api/shell/users');
-      if (this.view !== 'terminal' || !this.user) return;
-      if (!r.ok) { this.toast(r.err, 'err'); return }
+      this.termErr = '';
+      const [r, lib] = await Promise.all([this.get('/api/shell/users', 'shell'),
+        Promise.all([this.lib('xterm.js', 'addon-fit.js'), document.fonts.load(this.termFont + 'px "JetBrains Mono"').catch(() => { })]).then(() => true, () => false)]);
+      if (this.view !== 'terminal' || !this.user || r.stale) return;
+      if (!r.ok || !lib) { const e = r.ok ? T('Das Terminal konnte nicht geladen werden.') : r.err; if (this.termUsers.length) this.toast(e, 'err'); else this.termErr = e; return }
       this.termUsers = r.data.users;
       const known = n => this.termUsers.some(u => u.name === n);
       if (!known(this.termUser)) {
@@ -1373,4 +1395,6 @@ window.viewsMixin = () => {
     },
     closeTerm() { if (ws) { const s = ws; ws = null; s.close() } term && term.dispose(); term = fit = null; this.termState = 'idle' },
   };
+  for (const n of ['saveUser', 'savePw', 'saveMyPw', 'saveSmbUser', 'placeSubmit', 'fNameSave', 'fwAdd']) mix[n] = once(mix[n]);
+  return mix;
 };

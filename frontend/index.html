@@ -6,35 +6,53 @@
 <title>Server Management</title>
 <meta name="theme-color" content="#09090b">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2371717a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='20' height='8' x='2' y='2' rx='2'/%3E%3Crect width='20' height='8' x='2' y='14' rx='2'/%3E%3Cpath d='M6 6h.01M6 18h.01'/%3E%3C/svg%3E">
+<link rel="preload" href="vendor/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="vendor/xterm.css">
 <link rel="stylesheet" href="css/app.css">
-<script src="vendor/sonner.js"></script>
-<script src="js/i18n.js"></script>
-<script src="js/transfers.js"></script>
-<script src="js/app.js"></script>
-<script src="js/views.js"></script>
-<script src="js/ui.js"></script>
-<script src="vendor/xterm.js" defer></script>
-<script src="vendor/addon-fit.js" defer></script>
-<script src="vendor/qrcode.js" defer></script>
+<script>try { document.documentElement.dataset.theme = localStorage.getItem('theme') || 'dark'; document.title = localStorage.getItem('serverName') || document.title } catch { }</script>
+<script src="js/i18n.js" defer></script>
+<script src="js/load.js" defer></script>
+<script src="js/transfers.js" defer></script>
+<script src="js/app.js" defer></script>
+<script src="js/views.js" defer></script>
+<script src="js/ui.js" defer></script>
+<script src="vendor/sonner.js" defer></script>
 <script src="vendor/alpine.min.js" defer></script>
 </head>
-<body x-data="app" x-cloak>
-<div class="boot" x-show="booting"><svg class="i spin"><use href="vendor/icons.svg#loader-circle"/></svg></div>
+<body x-data="app">
+<div class="boot"><p x-cloak x-show="bootErr" role="alert" x-text="t('Server nicht erreichbar. Neuer Versuch alle 3 Sekunden.')"></p></div>
+<script>
+// Same frame as last time while the scripts load: sidebar, page title and boxes in the size of the last visit
+try {
+  const shell = JSON.parse(localStorage.getItem('shell')), seen = JSON.parse(localStorage.getItem('seen')) || {};
+  if (shell) {
+    const el = (tag, cls, ...kids) => { const e = document.createElement(tag); if (cls) e.className = cls; e.append(...kids); return e };
+    const icon = n => { const ns = 'http://www.w3.org/2000/svg', s = document.createElementNS(ns, 'svg'), u = document.createElementNS(ns, 'use'); s.setAttribute('class', 'i'); u.setAttribute('href', 'vendor/icons.svg#' + n); s.append(u); return s };
+    const want = (location.hash.match(/^#\/(\w+)/) || [])[1], all = shell.nav.flatMap(g => g.i), cur = all.find(n => n[0] === want) || all[0];
+    const w = innerWidth < 600 ? 's:' : innerWidth < 1100 ? 'm:' : 'l:', head = el('div', 'page-head', el('h1', '', cur[2]));
+    head.style.minHeight = (seen[w + 'head:' + cur[0]] || 0) + 'px';
+    const cards = (seen[w + 'page:' + cur[0]] || [320]).map((h, i) => { const c = el('div', 'card skels' + (i ? ' section' : '')); c.style.height = h + 'px'; for (let k = 0; h >= 40 && k < h / 44; k++) c.append(el('i')); return c });
+    const nav = el('nav', 'nav', ...shell.nav.map(g => el('div', 'nav-group', ...(g.t ? [el('div', 'nav-title', g.t)] : []), ...g.i.map(n => { const a = el('a', n === cur ? 'active' : '', icon(n[1]), el('span', '', n[2])); a.href = '#/' + n[0]; return a }))));
+    document.querySelector('.boot').append(el('div', 'app', el('aside', 'side', el('div', 'brand', el('b', '', localStorage.getItem('serverName') || '')), nav, el('div', 'side-foot', el('div', 'user-btn', el('b', '', shell.user), icon('chevrons-up-down')))),
+      el('div', 'main', el('header', 'top', icon('menu'), el('span', 'top-t', cur[2])), el('div', 'page', head, ...cards))));
+  }
+} catch { }
+</script>
 
-<main class="login" x-show="!booting && !user">
+<main class="login" x-cloak x-show="!booting && !user">
   <form class="login-card" @submit.prevent="doLogin()">
     <div class="seg login-lang" role="group" :aria-label="t('Sprache wechseln')"><button type="button" :class="{on:lang==='de'}" :aria-pressed="lang==='de'" @click="setLang('de')">DE</button><button type="button" :class="{on:lang==='en'}" :aria-pressed="lang==='en'" @click="setLang('en')">EN</button></div>
-    <h1 x-text="serverName"></h1><p class="muted" x-text="t('Bitte melde dich an.')"></p>
+    <h1 x-text="serverName"></h1>
     <label for="u" x-text="t('Benutzername')"></label><input id="u" x-model="login.username" autocomplete="username" autofocus required>
     <label for="p" x-text="t('Passwort')"></label><input id="p" type="password" x-model="login.password" autocomplete="current-password" required>
-    <div class="err-msg" role="alert" x-show="login.error" x-text="login.error"></div>
+    <div class="login-err" role="alert" x-text="login.error"></div>
     <button class="btn primary block" :disabled="login.busy">
       <svg class="i spin" x-show="login.busy"><use href="vendor/icons.svg#loader-circle"/></svg><span x-text="t('Anmelden')"></span></button>
   </form>
 </main>
 
-<div class="app" x-show="user" @keydown.escape.window="menu=false;pop=null;if(fs)fs.sheet=false">
+<div class="net-bar" aria-hidden="true" x-cloak x-show="net>0 || fs?.busy"></div>
+<div class="app" x-cloak x-show="user" @keydown.escape.window="menu=false;pop=null;if(fs)fs.sheet=false">
   <div class="scrim" :class="{open:menu}" @click="menu=false"></div>
   <aside class="side" :class="{open:menu}">
     <div class="brand"><b x-text="serverName" :title="serverName"></b><button class="btn sm icon ghost" x-show="user?.role==='admin'" @click="menu=false;openServerName()" :title="t('Servername ändern')" :aria-label="t('Servername ändern')"><svg class="i"><use href="vendor/icons.svg#pencil"/></svg></button></div>
@@ -50,36 +68,36 @@
     </nav>
     <div class="side-foot">
       <div class="pop up" role="menu" x-show="pop==='user'" @click.outside="pop=null" @keydown="popKey($event)">
-        <button role="menuitem" @click="pop=null;toggleTheme()"><svg class="i"><use :href="'vendor/icons.svg#'+(theme==='dark'?'sun':'moon')"/></svg><span x-text="theme==='dark' ? t('Helles Design') : t('Dunkles Design')"></span></button>
-        <button role="menuitem" @click="pop=null;setLang(lang==='de'?'en':'de')"><svg class="i"><use href="vendor/icons.svg#languages"/></svg><span x-text="lang==='de' ? 'English' : 'Deutsch'"></span></button>
-        <button role="menuitem" @click="pop=null;menu=false;openMyPw()"><svg class="i"><use href="vendor/icons.svg#key-round"/></svg><span x-text="t('Passwort ändern')"></span></button>
+        <div class="pop-note" x-text="t('Rolle')+': '+user?.role"></div>
+        <button role="menuitem" @click="pop=null;toggleTheme()"><span x-text="theme==='dark' ? t('Helles Design') : t('Dunkles Design')"></span></button>
+        <button role="menuitem" @click="pop=null;setLang(lang==='de'?'en':'de')"><span x-text="lang==='de' ? 'English' : 'Deutsch'"></span></button>
+        <button role="menuitem" @click="pop=null;menu=false;openMyPw()"><span x-text="t('Passwort ändern')"></span></button>
         <hr class="pop-sep">
-        <button role="menuitem" @click="pop=null;logout()"><svg class="i"><use href="vendor/icons.svg#log-out"/></svg><span x-text="t('Abmelden')"></span></button>
+        <button role="menuitem" @click="pop=null;logout()"><span x-text="t('Abmelden')"></span></button>
       </div>
-      <button class="user-btn" @click.stop="popToggle('user')" aria-haspopup="menu" :aria-expanded="pop==='user'" :aria-label="t('Konto und Einstellungen')"><span class="avatar" aria-hidden="true" x-text="(user?.username||'?')[0]"></span><span><b x-text="user?.username"></b><small x-text="user?.role"></small></span><svg class="i"><use href="vendor/icons.svg#chevrons-up-down"/></svg></button>
+      <button class="user-btn" @click.stop="popToggle('user')" aria-haspopup="menu" :aria-expanded="pop==='user'" :aria-label="t('Konto und Einstellungen')"><b x-text="user?.username"></b><svg class="i"><use href="vendor/icons.svg#chevrons-up-down"/></svg></button>
     </div>
   </aside>
   <div class="main">
     <header class="top">
       <button class="btn sm icon ghost burger" @click="menu=true" :aria-label="t('Menü')" :aria-expanded="menu"><svg class="i"><use href="vendor/icons.svg#menu"/></svg></button>
-      <ol class="trail" :aria-label="t('Pfad')"><li x-show="cur?.group"><span x-text="cur?.group"></span><svg class="i"><use href="vendor/icons.svg#chevron-right"/></svg></li><li aria-current="page" x-text="cur?.label"></li></ol>
-      <div class="sp"></div>
-      <span class="live" role="status"><span class="dot" :class="live ? 'on' : 'err'"></span><span x-text="live ? t('Live') : t('Getrennt')"></span></span>
+      <span class="top-t" aria-hidden="true" x-text="cur?.label"></span>
     </header>
 
     <div class="banner" x-show="s?.power?.scheduled"><svg class="i"><use href="vendor/icons.svg#clock"/></svg><span x-text="schedText()"></span><a href="#/power" x-show="canOp()">Details</a></div>
     <div class="page">
-      <header class="page-head">
-        <div><h1 x-text="cur?.label"></h1>
+      <header class="page-head" :class="{full:['shares','vms','firewall'].includes(view)}" :style="headH()">
+        <div><div class="ph-t"><h1 x-text="cur?.label"></h1><span role="status"><span class="b err" x-show="lost" x-text="t('Getrennt')"></span></span></div>
+          <p class="ph-sk" x-show="subWait()" aria-hidden="true"></p>
           <p x-show="view==='overview' && s" x-text="t('{o}, läuft seit {u}',{o:s?.info.os, u:uptime(s?.uptime||0)})"></p>
-          <p class="state" x-show="view==='shares' && shr.status"><span class="dot" :class="shrHealth().dot" aria-hidden="true"></span><b x-text="shrHealth().text"></b>
+          <p class="state" x-show="view==='shares' && shr.status"><b :class="shrHealth().cls" x-text="shrHealth().text"></b>
             <span x-show="shrHealth().note" :title="shrHealth().fix ? '' : (shr.status?.hosts_allow||[]).join(', ')" x-text="shrHealth().note"></span>
             <button class="linkbtn inline underline" x-show="shrHealth().fix" @click="openFirewall()" x-text="t('Port öffnen')"></button></p>
-          <p class="state" x-show="view==='firewall' && fw.st"><span class="dot" :class="fw.st?.active ? 'on' : 'mid'" aria-hidden="true"></span><b x-text="fw.st?.active ? t('Firewall an') : t('Firewall aus')"></b>
+          <p class="state" x-show="view==='firewall' && fw.st"><b :class="{warntxt:!fw.st?.active}" x-text="fw.st?.active ? t('Firewall an') : t('Firewall aus')"></b>
             <span x-show="!fw.st?.active" x-text="t('Jeder Dienst ist aus dem Netzwerk erreichbar.')"></span></p>
           <p x-show="view==='vms' && vmHost" x-text="t('Server: {c} Kerne · {m} GB RAM · {d} frei',{c:vmHost?.cpus,m:vmGb(vmHost?.memory_mb||0),d:bytes(vmHost?.disk_free)})"></p>
-          <p x-show="view==='tunnel'" x-text="t('Zugriff auf diesen Server über VS Code im Web. Erreichbar für jeden, der Zugriff auf das VS-Code-Konto hat.')"></p>
-          <p x-show="view==='users'" x-text="t('Rollen: viewer (nur ansehen), operator (Services und Energie steuern), admin (alles)')"></p>
+          <p x-show="view==='tunnel'" x-text="t('Wer Zugriff auf das VS-Code-Konto hat, erreicht auch diesen Server.')"></p>
+          <p x-show="view==='power' && s && !subWait()"><span x-text="t('Läuft seit {u}.',{u:uptime(s?.uptime||0)})"></span> <span :class="{warntxt:s?.power?.reboot_required}" x-text="pwReboot()"></span> <span x-show="power?.updates!=null" x-text="power?.updates===1 ? t('1 Update verfügbar.') : t('{n} Updates verfügbar.',{n:power?.updates})"></span></p>
           <p x-show="view==='audit'" x-text="t('Die letzten 200 Einträge')"></p>
         </div>
         <div class="ph-acts" x-show="view==='files'">
@@ -87,8 +105,8 @@
           <div class="pop-wrap">
             <button class="btn sm primary" :disabled="!fs.data?.writable" @click.stop="popToggle('up')" aria-haspopup="menu" :aria-expanded="pop==='up'"><svg class="i"><use href="vendor/icons.svg#upload"/></svg><span x-text="t('Hochladen')"></span><svg class="i caret"><use href="vendor/icons.svg#chevron-down"/></svg></button>
             <div class="pop right" role="menu" x-show="pop==='up'" x-transition.opacity.duration.120ms @click.outside="pop=null" @keydown="popKey($event)">
-              <button @click="pop=null;$refs.pick.click()"><svg class="i"><use href="vendor/icons.svg#file"/></svg><span x-text="t('Dateien hochladen')"></span></button>
-              <button @click="pop=null;$refs.pickdir.click()"><svg class="i"><use href="vendor/icons.svg#folder"/></svg><span x-text="t('Ordner hochladen')"></span></button>
+              <button @click="pop=null;$refs.pick.click()"><span x-text="t('Dateien hochladen')"></span></button>
+              <button @click="pop=null;$refs.pickdir.click()"><span x-text="t('Ordner hochladen')"></span></button>
             </div>
             <input type="file" multiple hidden x-ref="pick" @change="fPick($event)">
             <input type="file" webkitdirectory hidden x-ref="pickdir" @change="fPickDir($event)">
@@ -96,16 +114,16 @@
           <div class="pop-wrap">
             <button class="btn sm icon ghost" @click.stop="popToggle('more')" aria-haspopup="menu" :aria-expanded="pop==='more'" :aria-label="t('Weitere Aktionen')" :title="t('Weitere Aktionen')"><svg class="i"><use href="vendor/icons.svg#ellipsis"/></svg></button>
             <div class="pop right" role="menu" x-show="pop==='more'" x-transition.opacity.duration.120ms @click.outside="pop=null" @keydown="popKey($event)">
-              <button @click="pop=null;fs.hidden=!fs.hidden;fLoad(fs.path,true)" role="menuitemcheckbox" :aria-checked="fs.hidden"><svg class="i" :style="fs.hidden ? '' : 'visibility:hidden'"><use href="vendor/icons.svg#check"/></svg><span x-text="t('Versteckte Dateien zeigen')"></span></button>
-              <button @click="pop=null;fLoad(fs.path,true)"><svg class="i"><use href="vendor/icons.svg#rotate-cw"/></svg><span x-text="t('Aktualisieren')"></span></button>
+              <button @click="pop=null;fs.hidden=!fs.hidden;fLoad(fs.path,true)" role="menuitemcheckbox" :aria-checked="fs.hidden"><span x-text="t('Versteckte Dateien zeigen')"></span><svg class="i" :style="fs.hidden ? '' : 'visibility:hidden'"><use href="vendor/icons.svg#check"/></svg></button>
+              <button @click="pop=null;fLoad(fs.path,true)"><span x-text="t('Aktualisieren')"></span></button>
             </div>
           </div>
         </div>
-        <div class="ph-acts" x-show="view==='shares' && shr.status">
+        <div class="ph-acts" x-show="view==='shares'" :class="{wait:!shr.status}">
           <button class="btn sm primary" @click="newShare()" x-text="t('Neue Freigabe')"></button>
-          <button class="btn sm icon ghost" @click="loadShares()" :title="t('Aktualisieren')" :aria-label="t('Aktualisieren')"><svg class="i"><use href="vendor/icons.svg#rotate-cw"/></svg></button>
+          <button class="btn sm icon ghost" @click="refresh('shares',()=>loadShares())" :title="t('Aktualisieren')" :aria-label="t('Aktualisieren')"><svg class="i" :class="{turn:re.shares}"><use href="vendor/icons.svg#rotate-cw"/></svg></button>
         </div>
-        <div class="ph-acts" x-show="view==='firewall' && fw.st">
+        <div class="ph-acts" x-show="view==='firewall'" :class="{wait:!fw.st}">
           <button class="btn sm primary" x-show="fw.st?.active" :disabled="!!fw.busy" @click="fwOpenDlg()" x-text="t('Port freigeben')"></button>
           <button class="btn sm primary" x-show="!fw.st?.active" :disabled="!!fw.busy" @click="fwToggle()" x-text="t('Einschalten')"></button>
           <div class="pop-wrap">
@@ -121,40 +139,63 @@
         <div class="ph-acts" x-show="view==='vms'">
           <button class="btn sm primary" @click="vmNewOpen()" :disabled="vmHost && !vmHost.can_create" :title="vmHost && !vmHost.can_create ? t('virt-install fehlt; bitte install.sh erneut ausführen') : ''"><svg class="i"><use href="vendor/icons.svg#plus"/></svg><span x-text="t('Neue VM')"></span></button>
         </div>
-        <div class="ph-acts" x-show="view==='tunnel' && tunnel">
+        <div class="ph-acts" x-show="view==='tunnel'" :class="{wait:!tunnel}">
           <span class="sub" role="status" x-show="tunnelWait" x-text="tunnelWait==='stop' ? t('Warte, bis der Tunnel beendet ist …') : t('Warte auf die Verbindung …')"></span>
           <button class="btn sm primary" x-show="tunnel?.state==='stopped'" :disabled="!!tunnelBusy || !!tunnelWait" @click="runTunnel('start')"><svg class="i spin" x-show="tunnelBusy==='start'"><use href="vendor/icons.svg#loader-circle"/></svg><span x-text="t('Starten')"></span></button>
           <button class="btn sm" x-show="tunnel?.state!=='stopped'" :disabled="!!tunnelBusy || !!tunnelWait" @click="askTunnel('restart')"><svg class="i spin" x-show="tunnelBusy==='restart'"><use href="vendor/icons.svg#loader-circle"/></svg><span x-text="tunnel?.state==='disconnected'||tunnel?.state==='login'?t('Neu verbinden'):t('Neustarten')"></span></button>
           <button class="btn sm" x-show="tunnel?.state!=='stopped'" :disabled="!!tunnelBusy || !!tunnelWait" @click="askTunnel('stop')"><svg class="i spin" x-show="tunnelBusy==='stop'"><use href="vendor/icons.svg#loader-circle"/></svg><span x-text="t('Stoppen')"></span></button>
-          <button class="btn sm icon ghost" @click="loadTunnel()" :title="t('Aktualisieren')" :aria-label="t('Aktualisieren')"><svg class="i"><use href="vendor/icons.svg#rotate-cw"/></svg></button>
+          <button class="btn sm icon ghost" @click="refresh('tunnel',()=>loadTunnel())" :title="t('Aktualisieren')" :aria-label="t('Aktualisieren')"><svg class="i" :class="{turn:re.tunnel}"><use href="vendor/icons.svg#rotate-cw"/></svg></button>
         </div>
         <div class="ph-acts" x-show="view==='users'"><button class="btn sm primary" @click="openUser()"><svg class="i"><use href="vendor/icons.svg#plus"/></svg><span x-text="t('Benutzer anlegen')"></span></button></div>
-        <div class="ph-acts" x-show="view==='audit'"><button class="btn sm" @click="loadAudit()"><svg class="i"><use href="vendor/icons.svg#rotate-cw"/></svg><span x-text="t('Aktualisieren')"></span></button></div>
+        <div class="ph-acts" x-show="view==='audit'"><button class="btn sm" @click="refresh('audit',()=>loadAudit())"><svg class="i" :class="{turn:re.audit}"><use href="vendor/icons.svg#rotate-cw"/></svg><span x-text="t('Aktualisieren')"></span></button></div>
       </header>
 
 
       <section x-show="view==='overview'">
-        <div class="card" x-show="!s"><div class="skels" role="status" x-show="!s" :aria-label="t('Warte auf Messwerte …')"><i></i><i></i><i></i><i></i><i></i></div></div>
-        <div class="card strip" x-show="s">
-          <template x-for="c in cards" :key="c.key">
-            <div :class="tone(c.pct)">
-              <span class="k" x-text="c.label"></span><span class="val" :class="tone(c.pct)" x-text="c.val"></span><span class="sub" x-text="c.sub"></span>
-              <span class="meter" x-show="!c.h" :class="tone(c.pct)"><i :style="'width:'+(c.pct||0)+'%'"></i></span>
-              <svg class="spark" viewBox="0 0 120 40" preserveAspectRatio="none" x-show="c.h" aria-hidden="true">
-                <g><path class="area" :d="spark(c.h?.[0],c.smax,true)"/><path class="line" :d="spark(c.h?.[0],c.smax)"/></g>
-                <g class="alt" x-show="c.h?.[1]"><path class="area" :d="spark(c.h?.[1],c.smax,true)"/><path class="line" :d="spark(c.h?.[1],c.smax)"/></g>
-              </svg>
-            </div>
-          </template>
+        <div class="alert" x-show="lost && !s"><svg class="i"><use href="vendor/icons.svg#triangle-alert"/></svg><span x-text="t('Keine Live-Daten vom Server. Die Verbindung wird automatisch neu aufgebaut.')"></span></div>
+        <div role="status" x-show="!ov()" :aria-label="t('Warte auf Messwerte …')"><template x-for="(h,i) in skPage('overview',[164,97,121,241,300])" :key="i"><div class="card skels" :class="{section:i}" :style="`height:${h}px`"><template x-for="n in h < 40 ? 0 : skN(h)" :key="n"><i></i></template></div></template></div>
+        <div class="card probs" x-show="ov() && problems().length">
+          <template x-for="p in problems()" :key="p.key"><div class="entry">
+            <svg class="i" :class="p.cls" aria-hidden="true"><use href="vendor/icons.svg#triangle-alert"/></svg><b class="entry-main" x-text="p.text"></b>
+            <a class="btn sm ghost quiet" x-show="p.href" :href="p.href" @click="p.go && p.go()" x-text="t('Anzeigen')" :aria-label="t('Anzeigen')+': '+p.text"></a></div></template>
         </div>
-        <div class="section card hx" x-show="s">
+        <section class="card favs" x-show="ov() && favs().length" :aria-label="t('Favoriten')">
+          <template x-for="s in favs()" :key="s.name"><div class="fav">
+            <div class="fav-n" :title="s.label"><b x-text="short(s)"></b><span :class="{failed:'errtxt',activating:'warntxt',deactivating:'warntxt'}[s.state]||'muted'" x-text="stateLabel(s.state)"></span></div>
+            <div class="cell-acts" x-show="canOp()"><template x-for="a in (canOp()?acts(s):[])" :key="a">
+                <button class="btn sm" :aria-label="{start:'Start',stop:t('Stopp'),restart:t('Neustart')}[a]+': '+short(s)" :class="{'ghost quiet':a!=='start',danger:a==='stop'}" :disabled="!!busy[s.name]" @click="svcAction(s,a)"><svg class="i spin" x-show="busy[s.name]===a"><use href="vendor/icons.svg#loader-circle"/></svg><span x-text="{start:'Start',stop:t('Stopp'),restart:t('Neustart')}[a]"></span></button></template></div></div></template>
+        </section>
+        <template x-if="ov()"><div class="card now" x-init="fadeIn($el)">
+          <template x-for="g in graphs()" :key="g.key"><div class="now-g">
+            <div class="now-h"><b x-text="g.label"></b><span class="now-v"><template x-for="(v,k) in g.vals" :key="k"><span :class="tone(g.pct)"><i x-show="g.vals.length>1" :class="'sw s'+k"></i><span x-text="v"></span></span></template></span></div>
+            <svg viewBox="0 0 600 100" preserveAspectRatio="none" aria-hidden="true"><line class="base" x1="0" x2="600" y1="100" y2="100"/><line class="base" x1="0" x2="600" y1="0" y2="0"/>
+              <path class="line" :d="livePath(g.data[0],g.max)"/><path class="line s1" :d="livePath(g.data[1],g.max)"/></svg>
+            <div class="now-s"><span x-text="g.text"></span><template x-if="g.cores"><span class="cores" aria-hidden="true"><template x-for="(p,i) in s.cpu.per_core" :key="i"><span class="core" :title="t('Kern {i}: {p} %',{i,p})"><i :style="'height:'+p+'%'"></i></span></template></span></template></div>
+          </div></template></div></template>
+        <template x-if="ov() && drives().length"><section class="card drives section" x-init="fadeIn($el)" :aria-label="t('Speicherplatz')">
+          <template x-for="d in drives()" :key="d.mount"><div class="drive">
+            <div class="now-h"><span class="drive-n" :title="d.mount"><b x-text="d.name"></b> <span class="muted" x-text="d.mount"></span></span><b class="drive-f" :class="tone(d.pct)" x-text="d.free"></b></div>
+            <span class="meter" :class="tone(d.pct)"><i :style="'width:'+d.pct+'%'"></i></span>
+            <div class="now-s"><span x-text="d.used"></span><span x-text="d.pct.toFixed(0)+' %'"></span></div>
+          </div></template></section></template>
+        <template x-if="ov()"><dl class="card vals section" x-init="fadeIn($el)">
+          <template x-for="v in vals()" :key="v.key"><div class="vrow" :class="{plain: v.pct==null}">
+            <dt x-text="v.label"></dt>
+            <dd class="v-m" x-show="v.pct!=null"><span class="meter" :class="tone(v.pct)"><i :style="'width:'+v.pct+'%'"></i></span></dd>
+            <dd class="v-p" x-show="v.pct!=null" :class="tone(v.pct)" x-text="(v.pct||0).toFixed(0)+' %'"></dd>
+            <dd class="v-s" x-show="!v.items" x-text="v.text"></dd>
+            <template x-if="v.items"><dd class="v-s v-i"><template x-for="i in v.items" :key="i.label"><span><span class="muted" x-text="i.label"></span> <span x-text="i.val"></span></span></template></dd></template></div></template>
+        </dl></template>
+        <div class="section card hx" x-show="ov()">
           <div class="card-head"><h2 x-text="t('Verlauf')"></h2>
             <div class="tools">
               <button class="btn sm ghost quiet" x-show="hxHas()" @click="hx.table=!hx.table" :aria-pressed="hx.table" x-text="hx.table ? t('Als Diagramm') : t('Als Tabelle')"></button>
               <div class="seg" role="group" :aria-label="t('Zeitraum')"><template x-for="r in ['1h','24h','7d']" :key="r"><button type="button" :class="{on: hx.range===r}" :aria-pressed="hx.range===r" @click="hxRange(r)" x-text="{'1h':t('1 Std.'),'24h':t('24 Std.'),'7d':t('7 Tage')}[r]"></button></template></div>
             </div></div>
           <p class="card-note" x-show="hx.data && !hxHas()" x-text="t('Die Aufzeichnung läuft. Der Verlauf erscheint nach ein paar Minuten.')"></p>
-          <div class="card-body" x-show="hxHas() && !hx.table"><div class="hx-grid" x-show="hxHas()">
+          <div class="skels" role="status" x-show="!hx.data && !errs.history" :style="`height:${skH('hx',186)}px`" :aria-label="t('Lade …')"><template x-for="n in skN(skH('hx',186))" :key="n"><i></i></template></div>
+          <div class="empty" x-show="!hx.data && errs.history"><span x-text="errs.history"></span><button class="btn sm" @click="loadHistory()" x-text="t('Erneut versuchen')"></button></div>
+          <div class="card-body" data-sk="hx" :class="{dim:hx.data && hx.shown!==hx.range}" x-show="hxHas() && !hx.table" x-transition:enter="in" x-transition:enter-start="in0"><div class="hx-grid" x-show="hxHas()">
             <template x-for="c in hxCharts()" :key="c.key"><figure class="hx-chart">
               <figcaption><b x-text="c.title"></b>
                 <span class="hx-legend" x-show="c.series.length>1"><template x-for="(sr,k) in c.series" :key="k"><span><i :class="'sw s'+k"></i><span x-text="sr.label"></span></span></template></span></figcaption>
@@ -163,7 +204,6 @@
                 <div class="hx-plot" role="img" :aria-label="hxSummary(c)" @pointermove="hxMove($event,c)" @pointerdown="hxMove($event,c)" @pointerleave="hx.hover=null">
                   <svg viewBox="0 0 600 160" preserveAspectRatio="none" aria-hidden="true">
                     <line class="grid" x1="0" x2="600" y1="8" y2="8"/><line class="grid" x1="0" x2="600" y1="84" y2="84"/><line class="base" x1="0" x2="600" y1="160" y2="160"/>
-                    <path class="area" :d="hxPath(c, c.series[0], true)"/>
                     <path class="line s0" :d="hxPath(c, c.series[0])"/>
                     <path class="line s1" :d="c.series[1] ? hxPath(c, c.series[1]) : ''"/>
                   </svg>
@@ -184,47 +224,7 @@
               <td class="nw" :data-l="t('Zeit')" x-text="hxTime(p[0], true)"></td><td class="num" data-l="CPU" x-text="p[1].toFixed(0)+' %'"></td><td class="num" :data-l="t('Arbeitsspeicher')" x-text="p[2].toFixed(0)+' %'"></td>
               <td class="num" :data-l="t('Temperatur')" x-text="p[3]==null ? '–' : p[3].toFixed(0)+' °C'"></td><td class="num" :data-l="t('↓ Empfangen')" x-text="rate(p[4])"></td><td class="num" :data-l="t('↑ Gesendet')" x-text="rate(p[5])"></td></tr></template></tbody></table></div>
         </div>
-        <div class="section card" x-show="svcs">
-          <div class="card-head keep"><h2 x-text="t('Schnellzugriff')"></h2><a class="sub" href="#/services" x-text="t('Alle Services')"></a></div>
-          <p class="card-note" x-show="!favs().length" x-text="t('Noch keine Favoriten. Der Stern auf der Services-Seite legt einen Service hier ab.')"></p>
-          <template x-for="s in favs()" :key="s.name"><div class="entry">
-            <div class="entry-main"><b x-text="short(s)"></b><div class="sub" x-text="s.label"></div></div>
-            <span class="b" :class="stateCls(s.state)" x-text="stateLabel(s.state)"></span>
-            <div class="cell-acts" x-show="canOp()"><template x-for="a in (canOp()?acts(s):[])" :key="a">
-                <button class="btn sm ghost quiet" :class="{danger:a==='stop'}" :disabled="!!busy[s.name]" @click="svcAction(s,a)"><svg class="i spin" x-show="busy[s.name]===a"><use href="vendor/icons.svg#loader-circle"/></svg><span x-text="{start:'Start',stop:t('Stopp'),restart:t('Neustart')}[a]"></span></button></template></div></div></template>
-        </div>
-
-        <div class="cols section" x-show="s">
-          <div class="card"><div class="card-head"><h2>System</h2></div><div class="card-body"><dl class="kv">
-            <dt>Hostname</dt><dd x-text="s?.hostname"></dd>
-            <dt>Kernel</dt><dd x-text="s?.info.kernel+' · '+s?.info.arch"></dd>
-            <dt x-text="t('Prozessor')"></dt><dd x-text="s?.cpu.model"></dd>
-            <dt x-text="t('Gestartet')"></dt><dd x-text="date(s?.info.boot)"></dd>
-            <dt x-text="t('IP-Adressen')"></dt><dd><template x-for="ip in (s?.info.ips||[])" :key="ip"><div x-text="ip"></div></template></dd>
-            <dt x-text="t('Prozesse')"></dt><dd x-text="s?.info.procs"></dd>
-            <dt x-text="t('Angemeldet')"></dt><dd x-text="(s?.info.users||[]).join(', ') || '–'"></dd></dl></div></div>
-          <div class="stack"><div class="card"><div class="card-head"><h2 x-text="t('CPU-Kerne')"></h2></div><div class="card-body">
-            <div class="cores" :style="'grid-template-columns:repeat('+coreCols((s?.cpu.per_core||[1]).length)+',1fr)'"><template x-for="(p,i) in (s?.cpu.per_core||[])" :key="i"><div class="core" :title="t('Kern {i}: {p} %',{i,p})"><i :style="'height:'+p+'%'"></i></div></template></div>
-            <dl class="kv">
-              <dt x-text="t('Takt')"></dt><dd x-text="s?.cpu.freq ? s.cpu.freq+' MHz' : '–'"></dd>
-              <dt>Load (1/5/15 min)</dt><dd x-text="s?.load.join(' · ')"></dd>
-              <template x-for="tp in (s?.temps||[])" :key="tp.label"><div><dt x-text="tp.label"></dt><dd :class="tp.current>=85?'errtxt':''" x-text="tp.current+' °C'"></dd></div></template></dl></div></div>
-            <div class="card" x-show="svcs"><div class="card-head keep"><h2>Services</h2><span class="sub" x-text="t('{n} aktiv',{n:count('active')})"></span></div>
-              <p class="card-note" x-show="!count('failed')" x-text="t('Keine fehlgeschlagenen Services.')"></p>
-              <template x-for="f in (svcs||[]).filter(x=>x.state==='failed')" :key="f.name"><div class="entry"><div class="entry-main" x-text="short(f)"></div><span class="b err" x-text="stateLabel(f.state)"></span><a class="btn sm ghost quiet" href="#/services" @click="sf.mode='failed'" x-text="t('Anzeigen')"></a></div></template></div>
-          </div>
-          <div class="card"><div class="card-head"><h2 x-text="t('Speicher &amp; Laufwerke')"></h2></div><div class="card-body bars">
-              <div><div class="pair"><span>RAM</span><span x-text="bytes(s?.ram.used)+' / '+bytes(s?.ram.total)"></span></div>
-                <span class="meter" :class="tone(s?.ram.percent)"><i :style="'width:'+s?.ram.percent+'%'"></i></span>
-                <div class="sub" x-text="t('Verfügbar ')+bytes(s?.ram.available)+' · Cache '+bytes(s?.ram.cached)"></div></div>
-              <div><div class="pair"><span>Swap</span><span x-text="bytes(s?.ram.swap_used)+' / '+bytes(s?.ram.swap_total)"></span></div>
-                <span class="meter" :class="tone(s?.ram.swap_percent)"><i :style="'width:'+s?.ram.swap_percent+'%'"></i></span></div>
-              <template x-for="d in (s?.disks||[])" :key="d.mount"><div><div class="pair"><span x-text="d.mount"></span><span x-text="bytes(d.used)+' / '+bytes(d.total)"></span></div>
-                <span class="meter" :class="tone(d.percent)"><i :style="'width:'+d.percent+'%'"></i></span></div></template>
-              <div class="sub" x-text="t('Lesen ')+rate(s?.io.read_bps)+t(' · Schreiben ')+rate(s?.io.write_bps)"></div></div></div>
-        </div>
-
-        <div class="section card" x-show="s">
+        <div class="section card" x-show="ov()">
           <div class="card-head"><h2 x-text="t('Prozesse')"></h2>
             <div class="tools"><div class="searchbox"><svg class="i"><use href="vendor/icons.svg#search"/></svg><input x-ref="pq" type="text" :placeholder="t('Name, Benutzer oder PID …')" :aria-label="t('Name, Benutzer oder PID …')" x-model="pf.q" autocomplete="off" spellcheck="false"><button class="clear" x-show="pf.q" @click="pf.q='';$refs.pq.focus()" :aria-label="t('Suche leeren')"><svg class="i"><use href="vendor/icons.svg#x"/></svg></button></div>
               <select x-model="pf.user" :aria-label="t('Benutzer')"><option value="" x-text="t('Alle Benutzer')"></option><template x-for="u in procUsers()" :key="u"><option :value="u" x-text="u"></option></template></select>
@@ -235,24 +235,37 @@
               <th :class="[c[2],{active:pf.sort===c[0]}]" :aria-sort="pf.sort===c[0] ? (pf.dir<0?'descending':'ascending') : null"><button class="th-btn" @click="sortBy(c[0])"><span x-text="c[1]"></span><span aria-hidden="true" x-show="pf.sort===c[0]" x-text="pf.dir<0?'↓':'↑'"></span></button></th></template></tr></thead>
             <tbody><template x-for="p in procRows()" :key="p.pid"><tr>
               <td class="muted hm" x-text="p.pid"></td><td x-text="p.name"></td><td class="muted" x-text="p.user"></td>
-              <td class="num"><span x-text="p.cpu.toFixed(1)+' %'"></span><span class="bar"><i :style="'width:'+Math.min(p.cpu,100)+'%'"></i></span></td>
-              <td class="num"><span x-text="p.mem.toFixed(1)+' %'"></span><span class="bar"><i :style="'width:'+Math.min(p.mem,100)+'%'"></i></span></td>
+              <td class="num"><span x-text="p.cpu.toFixed(1)+' %'"></span></td>
+              <td class="num"><span x-text="p.mem.toFixed(1)+' %'"></span></td>
             </tr></template></tbody></table>
             <div class="empty" x-show="!procRows().length" x-text="t('Keine passenden Prozesse.')"></div></div>
+        </div>
+
+        <div class="section card" x-show="ov()">
+          <div class="card-head"><h2>System</h2></div>
+          <dl class="props sys">
+            <dt>Hostname</dt><dd x-text="s?.hostname"></dd>
+            <dt>Kernel</dt><dd x-text="s?.info.kernel+' ('+s?.info.arch+')'"></dd>
+            <dt x-text="t('Prozessor')"></dt><dd x-text="s?.cpu.model"></dd>
+            <dt x-text="t('Gestartet')"></dt><dd x-text="date(s?.info.boot)"></dd>
+            <dt x-text="t('IP-Adressen')"></dt><dd><template x-for="ip in (s?.info.ips||[])" :key="ip"><div x-text="ip"></div></template></dd>
+            <dt x-text="t('Prozesse')"></dt><dd x-text="s?.info.procs"></dd>
+            <dt x-text="t('Angemeldet')"></dt><dd x-text="(s?.info.users||[]).join(', ') || '–'"></dd></dl>
         </div>
       </section>
 
       <section x-show="view==='services'"><div class="card">
         <div class="card-head"><div class="searchbox"><svg class="i"><use href="vendor/icons.svg#search"/></svg><input x-ref="q" type="text" :placeholder="t('Service suchen …')" :aria-label="t('Service suchen …')" x-model="sf.q" autocomplete="off" spellcheck="false"><button class="clear" x-show="sf.q" @click="sf.q='';$refs.q.focus()" :aria-label="t('Suche leeren')"><svg class="i"><use href="vendor/icons.svg#x"/></svg></button></div>
           <div class="seg" role="group" :aria-label="t('Status')"><template x-for="m in [['active',t('Aktiv')],['failed',t('Fehlgeschlagen')],['fav',t('Favoriten')],['all',t('Alle')]]" :key="m[0]">
-            <button :class="{on:sf.mode===m[0]}" :aria-pressed="sf.mode===m[0]" @click="sf.mode=m[0]"><span x-text="m[1]"></span><small x-text="count(m[0])"></small></button></template></div></div>
-        <div class="skels" role="status" x-show="!svcs" :aria-label="t('Lade Services …')"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+            <button :class="{on:sf.mode===m[0]}" :aria-pressed="sf.mode===m[0]" @click="sf.mode=m[0]"><span x-text="m[1]"></span><small :style="svcs ? '' : 'visibility:hidden'" x-text="svcs ? count(m[0]) : seenN('svc:'+m[0])"></small></button></template></div></div>
+        <div class="skels" role="status" x-show="!svcs && !errs.services" :style="`height:${skH('services',420)}px`" :aria-label="t('Lade Services …')"><template x-for="n in skN(skH('services',420))" :key="n"><i></i></template></div>
+        <div class="empty" x-show="!svcs && errs.services"><span x-text="errs.services"></span><button class="btn sm" @click="loadServices()" x-text="t('Erneut versuchen')"></button></div>
         <div class="empty" x-show="svcs && !filtered().length" x-text="t('Keine Services gefunden.')"></div>
-        <div class="tw" x-show="svcs && filtered().length"><table class="rt"><thead><tr><th style="width:44px"><span hidden x-text="t('Favoriten')"></span></th><th>Service</th><th>Status</th><th>Autostart</th><th></th></tr></thead><tbody>
+        <div class="tw" data-sk="services" x-show="svcs && filtered().length" x-transition:enter="in" x-transition:enter-start="in0"><table class="rt"><thead><tr><th style="width:44px"><span hidden x-text="t('Favoriten')"></span></th><th>Service</th><th>Status</th><th>Autostart</th><th></th></tr></thead><tbody>
           <template x-for="s in filtered()" :key="s.name"><tr>
-            <td><button class="star" :class="{on:s.fav}" @click="toggleFav(s)" :aria-pressed="!!s.fav" :aria-label="s.fav?t('Aus Schnellzugriff entfernen'):t('Zum Schnellzugriff hinzufügen')" :title="s.fav?t('Aus Schnellzugriff entfernen'):t('Zum Schnellzugriff hinzufügen')"><svg class="i"><use href="vendor/icons.svg#star"/></svg></button></td>
+            <td><button class="star" :class="{on:s.fav}" @click="toggleFav(s)" :aria-pressed="!!s.fav" :aria-label="s.fav?t('Aus Favoriten entfernen'):t('Zu Favoriten hinzufügen')" :title="s.fav?t('Aus Favoriten entfernen'):t('Zu Favoriten hinzufügen')"><svg class="i"><use href="vendor/icons.svg#star"/></svg></button></td>
             <td class="wide"><b x-text="short(s)"></b><div class="sub wrap" style="max-width:460px" x-text="s.label"></div></td>
-            <td><span class="b" :class="stateCls(s.state)" x-text="stateLabel(s.state)"></span> <span class="sub" x-show="s.sub && !['running','failed','dead'].includes(s.sub)" x-text="s.sub"></span></td>
+            <td data-l="Status"><span class="b" :class="stateCls(s.state)" x-text="stateLabel(s.state)"></span> <span class="sub" x-show="s.sub && !['running','failed','dead'].includes(s.sub)" x-text="s.sub"></span></td>
             <td data-l="Autostart"><button class="switch" x-show="canBoot(s)" :class="{on:s.boot==='enabled'}" :disabled="!canOp() || !!busy[s.name+':boot']" @click="toggleBoot(s)" role="switch" :aria-checked="s.boot==='enabled'" :aria-label="'Autostart '+short(s)" :title="'Autostart '+bootLabel(s.boot)"><i></i></button><span class="muted" x-show="!canBoot(s)" x-text="s.protected ? '–' : bootLabel(s.boot)"></span></td>
             <td class="full-m"><div class="cell-acts">
               <span class="muted" x-show="s.protected" :title="t('Geschützter Systemdienst')"><svg class="i"><use href="vendor/icons.svg#lock"/></svg></span>
@@ -263,7 +276,7 @@
 
 
       <section class="files" x-show="view==='files'" @dragover.prevent="if (fIsFiles($event)) fs.drag=true" @dragleave="fDragLeave($event)" @drop.prevent="fDrop($event)">
-        <div class="alert" x-show="fs.err"><svg class="i"><use href="vendor/icons.svg#triangle-alert"/></svg><span x-text="fs.err"></span><button class="btn sm ghost" @click="fGo('~')" x-text="t('Zum Anfang')"></button></div>
+        <div class="alert" x-show="fs.err"><svg class="i"><use href="vendor/icons.svg#triangle-alert"/></svg><span x-text="fs.err"></span><button class="btn sm ghost" @click="fLoad(fs.want)" x-text="t('Erneut versuchen')"></button><button class="btn sm ghost" @click="fGo('~')" x-text="t('Zum Anfang')"></button></div>
         <div class="alert info" x-show="fs.data && fs.data.root && !fs.data.writable"><svg class="i"><use href="vendor/icons.svg#lock"/></svg><span x-text="fs.data?.in_base ? t('Der Dienst darf in diesem Ordner nicht schreiben, daher sind Hochladen, Ändern und Löschen deaktiviert. „sudo ./install.sh“ im Projektordner setzt die Rechte.') : t('Hier darf der Dienstbenutzer „dashboard“ nur lesen, daher sind Hochladen, Ändern und Löschen deaktiviert (normale Dateirechte des Systems).')"></span></div>
         <div class="fx">
         <div class="fx-scrim" :class="{open:fs.sheet}" @click="fs.sheet=false"></div>
@@ -272,36 +285,36 @@
             <button class="btn sm icon ghost" :class="{on:fs.editSide}" :title="fs.editSide ? t('Fertig') : t('Bearbeiten')" :aria-label="fs.editSide ? t('Fertig') : t('Bearbeiten')" @click="fs.editSide=!fs.editSide;pop=null" :aria-pressed="fs.editSide"><svg class="i"><use :href="'vendor/icons.svg#'+(fs.editSide ? 'check' : 'pencil')"/></svg></button>
             <button class="btn icon ghost sm fx-close" @click="fs.sheet=false" :aria-label="t('Schließen')"><svg class="i"><use href="vendor/icons.svg#x"/></svg></button></div>
           <p class="fx-hint" x-show="fs.editSide" x-text="t('Zum Umbenennen anklicken, zum Umsortieren ziehen oder das Menü ⋯ benutzen.')"></p>
-          <div class="fx-sec">
+          <div class="fx-sec" data-sk="pins" :class="{wait:!fs.data && !fs.err}" :style="!fs.data ? `min-height:${skH('pins',62)}px` : ''">
             <div class="fx-h" x-text="t('Angeheftet')"></div>
             <template x-for="(pl,i) in pins()" :key="pl.path"><div class="fx-item" @contextmenu.prevent="pop='pin'+i;$nextTick(()=>$el.querySelector('.pop button:not(:disabled)')?.focus())" :class="{active: !fs.editSide && activeLoc()===pl.path, over: isOver('pin',i)}" draggable="true" @dragstart="sideDragStart($event,'pin',i)" @dragover.prevent.stop="sideOver('pin',i)" @drop.prevent.stop="sideDrop('pin',i)" @dragend="sDrag=null;sOver=null">
               <span class="fx-grip" aria-hidden="true"><svg class="i"><use href="vendor/icons.svg#grip-vertical"/></svg></span>
               <button class="fx-link" @click="sideClick('pin',i,pl.path)" :title="fs.editSide ? t('Umbenennen') : pl.path"><svg class="i"><use href="vendor/icons.svg#folder"/></svg><span x-text="pl.name"></span></button>
               <button class="fx-more" @click.stop="popToggle('pin'+i)" :aria-label="t('Mehr zu {n}',{n:pl.name})" :aria-expanded="pop==='pin'+i"><svg class="i"><use href="vendor/icons.svg#ellipsis"/></svg></button>
               <div class="pop right" role="menu" x-show="pop==='pin'+i" @click.outside="pop=null" @keydown="popKey($event)">
-                <button @click="pop=null;sideRename('pin',i)"><svg class="i"><use href="vendor/icons.svg#pencil"/></svg><span x-text="t('Umbenennen')"></span></button>
-                <button @click="pop=null;sideMove('pin',i,-1)" :disabled="i===0"><svg class="i up"><use href="vendor/icons.svg#chevron-down"/></svg><span x-text="t('Nach oben')"></span></button>
-                <button @click="pop=null;sideMove('pin',i,1)" :disabled="i===pins().length-1"><svg class="i"><use href="vendor/icons.svg#chevron-down"/></svg><span x-text="t('Nach unten')"></span></button>
-                <button class="danger" @click="pop=null;pinRemove(i)"><svg class="i"><use href="vendor/icons.svg#x"/></svg><span x-text="t('Lösen')"></span></button>
+                <button @click="pop=null;sideRename('pin',i)"><span x-text="t('Umbenennen')"></span></button>
+                <button @click="pop=null;sideMove('pin',i,-1)" :disabled="i===0"><span x-text="t('Nach oben')"></span></button>
+                <button @click="pop=null;sideMove('pin',i,1)" :disabled="i===pins().length-1"><span x-text="t('Nach unten')"></span></button>
+                <button class="danger" @click="pop=null;pinRemove(i)"><span x-text="t('Lösen')"></span></button>
               </div>
             </div></template>
             <p class="fx-empty" x-show="fs.data && !pins().length" x-text="t('Ordner mit ☆ neben dem Pfad anheften')"></p>
           </div>
-          <div class="fx-sec">
+          <div class="fx-sec" data-sk="stor" :class="{wait:!fs.data && !fs.err}" :style="!fs.data ? `min-height:${skH('stor',62)}px` : ''">
             <div class="fx-h" x-text="t('Speicherorte|Leiste')"></div>
             <template x-for="(pl,i) in stor()" :key="pl.path"><div class="fx-item" @contextmenu.prevent="pop='stor'+i;$nextTick(()=>$el.querySelector('.pop button:not(:disabled)')?.focus())" :class="{active: !fs.editSide && activeLoc()===pl.path, over: isOver('stor',i)}" draggable="true" @dragstart="sideDragStart($event,'stor',i)" @dragover.prevent.stop="sideOver('stor',i)" @drop.prevent.stop="sideDrop('stor',i)" @dragend="sDrag=null;sOver=null">
               <span class="fx-grip" aria-hidden="true"><svg class="i"><use href="vendor/icons.svg#grip-vertical"/></svg></span>
               <button class="fx-link" @click="sideClick('stor',i,pl.path)" :title="fs.editSide ? t('Umbenennen') : pl.path"><svg class="i"><use :href="'vendor/icons.svg#'+(pl.orig==='Home' ? 'house' : pl.path==='/' ? 'server' : 'hard-drive')"/></svg><span x-text="pl.name"></span></button>
               <button class="fx-more" @click.stop="popToggle('stor'+i)" :aria-label="t('Mehr zu {n}',{n:pl.name})" :aria-expanded="pop==='stor'+i"><svg class="i"><use href="vendor/icons.svg#ellipsis"/></svg></button>
               <div class="pop right" role="menu" x-show="pop==='stor'+i" @click.outside="pop=null" @keydown="popKey($event)">
-                <button @click="pop=null;sideRename('stor',i)"><svg class="i"><use href="vendor/icons.svg#pencil"/></svg><span x-text="t('Umbenennen')"></span></button>
-                <button @click="pop=null;sideMove('stor',i,-1)" :disabled="i===0"><svg class="i up"><use href="vendor/icons.svg#chevron-down"/></svg><span x-text="t('Nach oben')"></span></button>
-                <button @click="pop=null;sideMove('stor',i,1)" :disabled="i===stor().length-1"><svg class="i"><use href="vendor/icons.svg#chevron-down"/></svg><span x-text="t('Nach unten')"></span></button>
-                <button x-show="pl.name!==pl.orig" @click="pop=null;storResetName(i)"><svg class="i"><use href="vendor/icons.svg#rotate-cw"/></svg><span x-text="t('Name „{n}“ wiederherstellen',{n:pl.orig})"></span></button>
+                <button @click="pop=null;sideRename('stor',i)"><span x-text="t('Umbenennen')"></span></button>
+                <button @click="pop=null;sideMove('stor',i,-1)" :disabled="i===0"><span x-text="t('Nach oben')"></span></button>
+                <button @click="pop=null;sideMove('stor',i,1)" :disabled="i===stor().length-1"><span x-text="t('Nach unten')"></span></button>
+                <button x-show="pl.name!==pl.orig" @click="pop=null;storResetName(i)"><span x-text="t('Name „{n}“ wiederherstellen',{n:pl.orig})"></span></button>
               </div>
             </div></template>
           </div>
-          <div class="fx-sec" x-show="feat('drives')">
+          <div class="fx-sec" data-sk="ext" :class="{wait:!drv.list && !errs.drives}" :style="{minHeight: drv.list ? '' : skH('ext',62)+'px'}" x-show="feat('drives')">
             <div class="fx-h"><span x-text="t('Externe Laufwerke')"></span>
               <button class="fx-act" x-show="!fs.editSide" @click="driveRefresh()" :disabled="drv.loading" :title="t('Aktualisieren')" :aria-label="t('Externe Laufwerke aktualisieren')"><svg class="i" :class="{spin: drv.loading}"><use href="vendor/icons.svg#rotate-cw"/></svg></button></div>
             <template x-for="(d,i) in (drv.list||[])" :key="d.name"><div class="fx-item drive" @contextmenu.prevent="(driveKey(d) || d.ejected) && (pop='drv'+i)" :class="{active: !fs.editSide && d.managed && activeLoc()===d.mountpoint, off: !fs.editSide && !d.managed && (d.mountpoint || !d.supported)}" :title="driveName(d) + ' · ' + driveSub(d)">
@@ -315,9 +328,9 @@
               <button class="btn sm ghost quiet fx-mount" x-show="!d.mountpoint && d.supported && !fs.editSide" :disabled="!!drv.busy[d.name]" @click="driveMount(d)" x-text="t('Einbinden')"></button>
               <template x-if="driveKey(d) || d.ejected"><div class="fx-mw"><button class="fx-more" @click.stop="popToggle('drv'+i)" :aria-label="t('Mehr zu {n}',{n:driveName(d)})" :aria-expanded="pop==='drv'+i"><svg class="i"><use href="vendor/icons.svg#ellipsis"/></svg></button>
               <div class="pop right" role="menu" x-show="pop==='drv'+i" @click.outside="pop=null" @keydown="popKey($event)">
-                <button x-show="driveKey(d)" @click="pop=null;sideRename('drive',i)"><svg class="i"><use href="vendor/icons.svg#pencil"/></svg><span x-text="t('Umbenennen')"></span></button>
-                <button x-show="(fs.data?.drive_names||{})[driveKey(d)]" @click="pop=null;driveRename(driveKey(d),'')"><svg class="i"><use href="vendor/icons.svg#rotate-cw"/></svg><span x-text="t('Name „{n}“ wiederherstellen',{n:d.label||d.model||d.name})"></span></button>
-                <button x-show="d.ejected" :disabled="!!drv.busy[d.name]" @click="pop=null;driveForget(d)"><svg class="i"><use href="vendor/icons.svg#x"/></svg><span x-text="t('Aus der Liste entfernen')"></span></button>
+                <button x-show="driveKey(d)" @click="pop=null;sideRename('drive',i)"><span x-text="t('Umbenennen')"></span></button>
+                <button x-show="(fs.data?.drive_names||{})[driveKey(d)]" @click="pop=null;driveRename(driveKey(d),'')"><span x-text="t('Name „{n}“ wiederherstellen',{n:d.label||d.model||d.name})"></span></button>
+                <button x-show="d.ejected" :disabled="!!drv.busy[d.name]" @click="pop=null;driveForget(d)"><span x-text="t('Aus der Liste entfernen')"></span></button>
               </div></div></template>
             </div></template>
             <p class="fx-empty" x-show="drv.list && !drv.list.length" x-text="t('Kein externes Laufwerk angeschlossen')"></p>
@@ -343,87 +356,85 @@
           <button class="btn sm primary" x-show="fs.clip" :disabled="!fs.data?.writable" @click="fPaste()"><svg class="i"><use href="vendor/icons.svg#clipboard"/></svg><span x-text="t('Hier einfügen')"></span></button>
           <button class="btn sm ghost" x-show="fs.clip" @click="fs.clip=null" x-text="t('Verwerfen')"></button>
         </div>
-        <div class="card files-card" :class="{drag:fs.drag}" @contextmenu="ctxOpen($event, null)">
+        <div class="card files-card" x-show="fs.data || !fs.err" :class="{drag:fs.drag, dim:fs.busy && fs.data}" :aria-busy="!!fs.busy" @contextmenu="ctxOpen($event, null)">
           <div class="drop-hint" x-show="fs.drag"><svg class="i"><use href="vendor/icons.svg#upload"/></svg><span x-text="t('Zum Hochladen hier ablegen')"></span></div>
-          <div class="skels" role="status" x-show="!fs.data && !fs.err" :aria-label="t('Lade …')"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="skels" role="status" x-show="!fs.data && !fs.err" :style="`height:${skH('files',405)}px`" :aria-label="t('Lade …')"><template x-for="n in skN(skH('files',405))" :key="n"><i></i></template></div>
           <div class="empty" x-show="fs.data && !fRows().length"><span x-text="fDeep() && fs.found?.busy ? t('Suche …') : fs.q ? t('Keine Treffer.') : t('Dieser Ordner ist leer. Ziehe Dateien hierher, um sie hochzuladen.')"></span></div>
-          <div class="tw" x-show="fRows().length"><table class="rt ft"><thead><tr>
+          <div class="tw" data-sk="files" x-show="fRows().length" x-transition:enter="in" x-transition:enter-start="in0"><table class="rt ft"><thead><tr>
             <th><input class="chk" type="checkbox" :checked="fAll()" @change="fToggleAll($event.target.checked)" :aria-label="t('Alle auswählen')" x-show="fs.data?.root && !fDeep()"></th>
             <template x-for="c in [['name','Name',''],['size',t('Größe'),'num'],['mtime',t('Geändert'),'']]" :key="c[0]">
               <th :class="[c[2],{active:fs.sort===c[0]}]" :aria-sort="fs.sort===c[0] ? (fs.dir<0?'descending':'ascending') : null"><button class="th-btn" @click="fSort(c[0])"><span x-text="c[1]"></span><span aria-hidden="true" x-show="fs.sort===c[0]" x-text="fs.dir<0?'↓':'↑'"></span></button></th></template>
             <th></th></tr></thead><tbody>
             <template x-for="e in fRows()" :key="e.path"><tr :class="{sel:fs.sel[e.path], ctxon: pop==='ctx' && ctx.list.includes(e)}" @contextmenu.stop="ctxOpen($event, e)">
               <td class="ck"><input class="chk" type="checkbox" x-show="fs.data?.root && !fDeep()" :checked="!!fs.sel[e.path]" @change="fToggle(e)" :aria-label="t('{n} auswählen',{n:e.name})"></td>
-              <td class="ft-name"><div class="ft-n"><button class="fname" @click="fOpen(e)" :title="e.name"><svg class="i" ><use :href="'vendor/icons.svg#'+fIcon(e)"/></svg><span x-text="e.name"></span></button> <span class="b" x-show="e.share" :title="t('Netzwerkfreigabe „{n}“',{n:e.share})" x-text="t('Freigabe')"></span> <span class="b" x-show="e.link" :title="t('Aktiver Download-Link')">Link</span></div><div class="ft-meta" x-text="[e.dir ? '' : bytes(e.size), e.mtime ? fDate(e.mtime) : ''].filter(Boolean).join(' · ')"></div><div class="ft-in" x-show="fDeep()"><svg class="i"><use href="vendor/icons.svg#folder"/></svg><button type="button" @click="fGo(e.dir_path)" :title="t('Ordner öffnen: {p}',{p:e.dir_path})" x-text="fRel(e)"></button></div></td>
+              <td class="ft-name"><div class="ft-n"><button class="fname" @click="fOpen(e)" :title="e.name"><svg class="i" :class="{spin:fs.opening===e.path}"><use :href="'vendor/icons.svg#'+(fs.opening===e.path ? 'loader-circle' : fIcon(e))"/></svg><span x-text="e.name"></span></button> <span class="b" x-show="e.share" :title="t('Netzwerkfreigabe „{n}“',{n:e.share})" x-text="t('Freigabe')"></span> <span class="b" x-show="e.link" :title="t('Aktiver Download-Link')">Link</span></div><div class="ft-meta" x-text="[e.dir ? '' : bytes(e.size), e.mtime ? fDate(e.mtime) : ''].filter(Boolean).join(' · ')"></div><div class="ft-in" x-show="fDeep()"><svg class="i"><use href="vendor/icons.svg#folder"/></svg><button type="button" @click="fGo(e.dir_path)" :title="t('Ordner öffnen: {p}',{p:e.dir_path})" x-text="fRel(e)"></button></div></td>
               <td class="num muted" :data-l="t('Größe')" x-text="e.dir ? '–' : bytes(e.size)"></td>
               <td class="muted date" :data-l="t('Geändert')" x-text="e.mtime ? fDate(e.mtime) : ''"></td>
               <td><div class="cell-acts" x-show="fs.data?.root">
-                <button class="btn sm icon ghost" @click="fDownload(e)" :title="e.dir?t('Ordner als ZIP herunterladen'):t('Herunterladen')" :aria-label="t('Herunterladen')"><svg class="i"><use href="vendor/icons.svg#download"/></svg></button>
-                <button class="btn sm icon ghost" x-show="user?.role==='admin' && e.shareable" @click="openLink(e)" :title="e.link?t('Es gibt Download-Links (neuen erstellen)'):e.dir?t('Download-Link erstellen'):t('Datei teilen')" :aria-label="e.dir?t('Download-Link'):t('Datei teilen')"><svg class="i"><use href="vendor/icons.svg#link"/></svg></button>
                 <button class="btn sm icon ghost more" @click.stop="fMenu($event, e)" aria-haspopup="menu" :title="t('Weitere Aktionen')" :aria-label="t('Mehr zu {n}',{n:e.name})"><svg class="i"><use href="vendor/icons.svg#ellipsis"/></svg></button></div></td>
             </tr></template></tbody></table></div></div>
 <template x-teleport="body"><div class="pop ctx" x-show="pop==='ctx'" :style="`left:${ctx.x}px;top:${ctx.y}px`" @pointerdown.outside="pop=null" @contextmenu.prevent @keydown="popKey($event)" @keydown.escape.prevent="pop=null" role="menu">
           <template x-if="ctx.bg"><div class="ctx-g">
-            <button x-show="fs.clip" :disabled="!fs.data?.writable" @click="ctxDo(()=>fPaste())"><svg class="i"><use href="vendor/icons.svg#clipboard"/></svg><span x-text="t('Hier einfügen')"></span></button>
+            <button x-show="fs.clip" :disabled="!fs.data?.writable" @click="ctxDo(()=>fPaste())"><span x-text="t('Hier einfügen')"></span></button>
             <hr class="pop-sep" x-show="fs.clip">
-            <button :disabled="!fs.data?.writable" @click="ctxDo(()=>fNewFolder())"><svg class="i"><use href="vendor/icons.svg#folder-plus"/></svg><span x-text="t('Neuer Ordner')"></span></button>
-            <button :disabled="!fs.data?.writable" @click="ctxDo(()=>fNewFile())"><svg class="i"><use href="vendor/icons.svg#file-text"/></svg><span x-text="t('Neue Textdatei')"></span></button>
-            <button :disabled="!fs.data?.writable" @click="ctxDo(()=>$refs.pick.click())"><svg class="i"><use href="vendor/icons.svg#file"/></svg><span x-text="t('Dateien hochladen')"></span></button>
-            <button :disabled="!fs.data?.writable" @click="ctxDo(()=>$refs.pickdir.click())"><svg class="i"><use href="vendor/icons.svg#folder"/></svg><span x-text="t('Ordner hochladen')"></span></button>
+            <button :disabled="!fs.data?.writable" @click="ctxDo(()=>fNewFolder())"><span x-text="t('Neuer Ordner')"></span></button>
+            <button :disabled="!fs.data?.writable" @click="ctxDo(()=>fNewFile())"><span x-text="t('Neue Textdatei')"></span></button>
+            <button :disabled="!fs.data?.writable" @click="ctxDo(()=>$refs.pick.click())"><span x-text="t('Dateien hochladen')"></span></button>
+            <button :disabled="!fs.data?.writable" @click="ctxDo(()=>$refs.pickdir.click())"><span x-text="t('Ordner hochladen')"></span></button>
             <hr class="pop-sep">
-            <button x-show="fs.data?.root && !fDeep() && fRows().length" @click="ctxDo(()=>fToggleAll(true))"><svg class="i"><use href="vendor/icons.svg#check"/></svg><span x-text="t('Alle auswählen')"></span></button>
-            <button @click="ctxDo(()=>{fs.hidden=!fs.hidden;fLoad(fs.path,true)})" role="menuitemcheckbox" :aria-checked="fs.hidden"><svg class="i" :style="fs.hidden ? '' : 'visibility:hidden'"><use href="vendor/icons.svg#check"/></svg><span x-text="t('Versteckte Dateien zeigen')"></span></button>
-            <button @click="ctxDo(()=>fLoad(fs.path,true))"><svg class="i"><use href="vendor/icons.svg#rotate-cw"/></svg><span x-text="t('Aktualisieren')"></span></button>
+            <button x-show="fs.data?.root && !fDeep() && fRows().length" @click="ctxDo(()=>fToggleAll(true))"><span x-text="t('Alle auswählen')"></span><svg class="i"><use href="vendor/icons.svg#check"/></svg></button>
+            <button @click="ctxDo(()=>{fs.hidden=!fs.hidden;fLoad(fs.path,true)})" role="menuitemcheckbox" :aria-checked="fs.hidden"><span x-text="t('Versteckte Dateien zeigen')"></span><svg class="i" :style="fs.hidden ? '' : 'visibility:hidden'"><use href="vendor/icons.svg#check"/></svg></button>
+            <button @click="ctxDo(()=>fLoad(fs.path,true))"><span x-text="t('Aktualisieren')"></span></button>
           </div></template>
           <template x-for="e in (!ctx.bg && ctx.list.length===1 ? ctx.list : [])" :key="e.path"><div class="ctx-g">
-            <button @click="ctxDo(()=>fOpen(e))"><svg class="i"><use :href="'vendor/icons.svg#'+fIcon(e)"/></svg><span x-text="t('Öffnen')"></span></button>
-            <button x-show="fCanTab(e)" @click="ctxDo(()=>fNewTab(e))"><svg class="i"><use href="vendor/icons.svg#external-link"/></svg><span x-text="t('In neuem Tab öffnen')"></span></button>
-            <button x-show="fs.data?.root" @click="ctxDo(()=>fDownload(e))"><svg class="i"><use href="vendor/icons.svg#download"/></svg><span x-text="e.dir ? t('Ordner als ZIP herunterladen') : t('Herunterladen')"></span></button>
-            <button x-show="user?.role==='admin' && fs.data?.root && !e.dir" @click="ctxDo(()=>openLink(e))"><svg class="i"><use href="vendor/icons.svg#link"/></svg><span x-text="t('Datei teilen')"></span></button>
-            <button x-show="user?.role==='admin' && fs.data?.root && e.dir && e.shareable" @click="ctxDo(()=>openLink(e))"><svg class="i"><use href="vendor/icons.svg#link"/></svg><span x-text="t('Download-Link erstellen')"></span></button>
-            <button x-show="fs.data?.root && e.dir && user?.role==='admin' && feat('shares')" @click="ctxDo(()=>openShare(e))"><svg class="i"><use href="vendor/icons.svg#share-2"/></svg><span x-text="e.share ? t('Freigabe bearbeiten') : t('Als Netzwerkfreigabe teilen')"></span></button>
+            <button @click="ctxDo(()=>fOpen(e))"><span x-text="t('Öffnen')"></span></button>
+            <button x-show="fCanTab(e)" @click="ctxDo(()=>fNewTab(e))"><span x-text="t('In neuem Tab öffnen')"></span></button>
+            <button x-show="fs.data?.root" @click="ctxDo(()=>fDownload(e))"><span x-text="e.dir ? t('Ordner als ZIP herunterladen') : t('Herunterladen')"></span></button>
+            <button x-show="user?.role==='admin' && fs.data?.root && !e.dir" @click="ctxDo(()=>openLink(e))"><span x-text="t('Datei teilen')"></span></button>
+            <button x-show="user?.role==='admin' && fs.data?.root && e.dir && e.shareable" @click="ctxDo(()=>openLink(e))"><span x-text="t('Download-Link erstellen')"></span></button>
+            <button x-show="fs.data?.root && e.dir && user?.role==='admin' && feat('shares')" @click="ctxDo(()=>openShare(e))"><span x-text="e.share ? t('Freigabe bearbeiten') : t('Als Netzwerkfreigabe teilen')"></span></button>
             <template x-if="fs.data?.root"><div class="ctx-g">
-              <button x-show="fEditable(e)" @click="ctxDo(()=>fEdit(e))"><svg class="i"><use href="vendor/icons.svg#pencil"/></svg><span x-text="t('Bearbeiten')"></span></button>
+              <button x-show="fEditable(e)" @click="ctxDo(()=>fEdit(e))"><span x-text="t('Bearbeiten')"></span></button>
               <hr class="pop-sep">
-              <button @click="ctxDo(()=>fClip('move',[e]))"><svg class="i"><use href="vendor/icons.svg#scissors"/></svg><span x-text="t('Ausschneiden')"></span></button>
-              <button @click="ctxDo(()=>fClip('copy',[e]))"><svg class="i"><use href="vendor/icons.svg#copy"/></svg><span x-text="t('Kopieren')"></span></button>
-              <button x-show="e.dir && fs.clip" :disabled="fs.clip?.paths.includes(e.path)" @click="ctxDo(()=>fPaste(e.path))"><svg class="i"><use href="vendor/icons.svg#clipboard"/></svg><span x-text="t('In diesen Ordner einfügen')"></span></button>
-              <button :disabled="!fs.data?.writable" @click="ctxDo(()=>fDuplicate([e]))"><svg class="i"><use href="vendor/icons.svg#copy"/></svg><span x-text="t('Duplizieren')"></span></button>
-              <button @click="ctxDo(()=>pickOpen('copy',[e]))"><svg class="i"><use href="vendor/icons.svg#folder"/></svg><span x-text="t('Kopieren nach …')"></span></button>
-              <button :disabled="!fs.data?.writable" @click="ctxDo(()=>pickOpen('move',[e]))"><svg class="i"><use href="vendor/icons.svg#folder"/></svg><span x-text="t('Verschieben nach …')"></span></button>
+              <button @click="ctxDo(()=>fClip('move',[e]))"><span x-text="t('Ausschneiden')"></span></button>
+              <button @click="ctxDo(()=>fClip('copy',[e]))"><span x-text="t('Kopieren')"></span></button>
+              <button x-show="e.dir && fs.clip" :disabled="fs.clip?.paths.includes(e.path)" @click="ctxDo(()=>fPaste(e.path))"><span x-text="t('In diesen Ordner einfügen')"></span></button>
+              <button :disabled="!fs.data?.writable" @click="ctxDo(()=>fDuplicate([e]))"><span x-text="t('Duplizieren')"></span></button>
+              <button @click="ctxDo(()=>pickOpen('copy',[e]))"><span x-text="t('Kopieren nach …')"></span></button>
+              <button :disabled="!fs.data?.writable" @click="ctxDo(()=>pickOpen('move',[e]))"><span x-text="t('Verschieben nach …')"></span></button>
               <hr class="pop-sep">
-              <button :disabled="!fs.data?.writable" @click="ctxDo(()=>fCompress([e]))"><svg class="i"><use href="vendor/icons.svg#package"/></svg><span x-text="t('Als ZIP komprimieren')"></span></button>
-              <button x-show="fArchive(e)" :disabled="!fs.data?.writable" @click="ctxDo(()=>fExtract(e))"><svg class="i"><use href="vendor/icons.svg#folder-plus"/></svg><span x-text="t('Hier entpacken')"></span></button>
+              <button :disabled="!fs.data?.writable" @click="ctxDo(()=>fCompress([e]))"><span x-text="t('Als ZIP komprimieren')"></span></button>
+              <button x-show="fArchive(e)" :disabled="!fs.data?.writable" @click="ctxDo(()=>fExtract(e))"><span x-text="t('Hier entpacken')"></span></button>
               <hr class="pop-sep">
-              <button :disabled="!fs.data?.writable" @click="ctxDo(()=>fRename(e))"><svg class="i"><use href="vendor/icons.svg#pencil"/></svg><span x-text="t('Umbenennen')"></span></button>
-              <button @click="ctxDo(()=>fCopyPath(e))"><svg class="i"><use href="vendor/icons.svg#file-text"/></svg><span x-text="t('Pfad kopieren')"></span></button>
+              <button :disabled="!fs.data?.writable" @click="ctxDo(()=>fRename(e))"><span x-text="t('Umbenennen')"></span></button>
+              <button @click="ctxDo(()=>fCopyPath(e))"><span x-text="t('Pfad kopieren')"></span></button>
               <hr class="pop-sep">
-              <button class="danger" :disabled="!fs.data?.writable" @click="ctxDo(()=>fDelete([e]))"><svg class="i"><use href="vendor/icons.svg#trash-2"/></svg><span x-text="t('Löschen')"></span></button>
+              <button class="danger" :disabled="!fs.data?.writable" @click="ctxDo(()=>fDelete([e]))"><span x-text="t('Löschen')"></span></button>
             </div></template>
           </div></template>
           <template x-if="!ctx.bg && ctx.list.length>1"><div class="ctx-g">
-            <button @click="ctxDo(()=>fZip(ctx.list))"><svg class="i"><use href="vendor/icons.svg#download"/></svg><span x-text="t('Als ZIP laden')"></span></button>
+            <button @click="ctxDo(()=>fZip(ctx.list))"><span x-text="t('Als ZIP laden')"></span></button>
             <hr class="pop-sep">
-            <button @click="ctxDo(()=>fClip('move',ctx.list))"><svg class="i"><use href="vendor/icons.svg#scissors"/></svg><span x-text="t('Ausschneiden')"></span></button>
-            <button @click="ctxDo(()=>fClip('copy',ctx.list))"><svg class="i"><use href="vendor/icons.svg#copy"/></svg><span x-text="t('Kopieren')"></span></button>
-            <button :disabled="!fs.data?.writable" @click="ctxDo(()=>fDuplicate(ctx.list))"><svg class="i"><use href="vendor/icons.svg#copy"/></svg><span x-text="t('Duplizieren')"></span></button>
-            <button @click="ctxDo(()=>pickOpen('copy',ctx.list))"><svg class="i"><use href="vendor/icons.svg#folder"/></svg><span x-text="t('Kopieren nach …')"></span></button>
-            <button :disabled="!fs.data?.writable" @click="ctxDo(()=>pickOpen('move',ctx.list))"><svg class="i"><use href="vendor/icons.svg#folder"/></svg><span x-text="t('Verschieben nach …')"></span></button>
-            <button :disabled="!fs.data?.writable" @click="ctxDo(()=>fCompress(ctx.list))"><svg class="i"><use href="vendor/icons.svg#package"/></svg><span x-text="t('Als ZIP komprimieren')"></span></button>
+            <button @click="ctxDo(()=>fClip('move',ctx.list))"><span x-text="t('Ausschneiden')"></span></button>
+            <button @click="ctxDo(()=>fClip('copy',ctx.list))"><span x-text="t('Kopieren')"></span></button>
+            <button :disabled="!fs.data?.writable" @click="ctxDo(()=>fDuplicate(ctx.list))"><span x-text="t('Duplizieren')"></span></button>
+            <button @click="ctxDo(()=>pickOpen('copy',ctx.list))"><span x-text="t('Kopieren nach …')"></span></button>
+            <button :disabled="!fs.data?.writable" @click="ctxDo(()=>pickOpen('move',ctx.list))"><span x-text="t('Verschieben nach …')"></span></button>
+            <button :disabled="!fs.data?.writable" @click="ctxDo(()=>fCompress(ctx.list))"><span x-text="t('Als ZIP komprimieren')"></span></button>
             <hr class="pop-sep">
-            <button class="danger" :disabled="!fs.data?.writable" @click="ctxDo(()=>fDelete(ctx.list))"><svg class="i"><use href="vendor/icons.svg#trash-2"/></svg><span x-text="t('{n} Elemente löschen',{n:ctx.list.length})"></span></button>
+            <button class="danger" :disabled="!fs.data?.writable" @click="ctxDo(()=>fDelete(ctx.list))"><span x-text="t('{n} Elemente löschen',{n:ctx.list.length})"></span></button>
           </div></template>
         </div></template>
         <p class="sub section" x-show="fDeep()" x-text="fFoundLine()" role="status"></p>
-        <p class="sub section" x-show="fs.data?.root && !fDeep()"><span x-text="bytes(fs.data?.free)+t(' frei von ')+bytes(fs.data?.total)"></span> · <span x-text="fRows().length+t(' Einträge')"></span><span x-show="fs.data?.truncated" x-text="t('· Anzeige auf 5000 Einträge begrenzt')"></span></p>
+        <p class="sub section" x-show="fs.data?.root && !fDeep()"><span x-text="bytes(fs.data?.free)+t(' frei von ')+bytes(fs.data?.total)"></span> · <span x-text="fRows().length===1 ? t('1 Eintrag') : t('{n} Einträge',{n:fRows().length})"></span><span x-show="fs.data?.truncated" x-text="t('· Anzeige auf 5000 Einträge begrenzt')"></span></p>
         </div></div>
       </section>
 
 
       <section class="shr" x-show="view==='shares'">
-        <div class="alert" x-show="shr.err"><svg class="i"><use href="vendor/icons.svg#triangle-alert"/></svg><span x-text="shr.err"></span></div>
-        <div class="card" x-show="!shr.status && !shr.err"><div class="skels" role="status" x-show="!shr.status && !shr.err" :aria-label="t('Prüfe Samba …')"><i></i><i></i><i></i></div></div>
-        <template x-if="shr.status"><div>
+        <div class="alert" x-show="shr.err"><svg class="i"><use href="vendor/icons.svg#triangle-alert"/></svg><span x-text="shr.err"></span><button class="btn sm ghost" @click="loadShares()" x-text="t('Erneut versuchen')"></button></div>
+        <div role="status" x-show="!shr.status && !shr.err" :aria-label="t('Prüfe Samba …')"><template x-for="(h,i) in skPage('shares',[103,160])" :key="i"><div class="card skels" :class="{section:i}" :style="`height:${h}px`"><template x-for="n in h < 40 ? 0 : skN(h)" :key="n"><i></i></template></div></template></div>
+        <template x-if="shr.status"><div x-init="fadeIn($el)">
         <div class="card list">
           <p class="empty" x-show="shr.list && !shr.list.length" x-text="t('Noch keine Ordner freigegeben.')"></p>
           <template x-for="s in (shr.list||[])" :key="s.name"><div class="item" :class="{open: shr.sel===s.name}">
@@ -454,7 +465,7 @@
         </div>
         </div></template>
 
-        <div class="card section shr-sec" x-show="(shr.links||[]).length">
+        <div class="card section shr-sec" x-show="shr.status && (shr.links||[]).length">
           <div class="card-head"><h2 x-text="t('Download-Links')"></h2></div>
           <template x-for="l in (shr.links||[])" :key="l.id"><div class="entry">
             <div class="entry-main"><b x-text="l.name" :title="l.path"></b><div class="meta"><span :class="{errtxt:l.expired}" x-text="l.expired ? t('abgelaufen') : l.expires ? t('bis {d}',{d:fDate(l.expires)}) : t('unbegrenzt')"></span>
@@ -467,22 +478,18 @@
 
       <section x-show="view==='terminal'" @keydown.escape.window="!$event.target.closest('.xterm') && (termFull = false)"><div class="card term-card" :class="{full: termFull}">
         <div class="term-bar"><template x-if="termUser && termUsers.length > 1"><select class="term-user" :aria-label="t('Linux-Benutzer')" :value="termUser" @change="termPick($el.value); $el.value = termUser"><template x-for="u in termUsers" :key="u.name"><option :value="u.name" :selected="u.name === termUser" x-text="u.password ? u.name : u.name + t(' (ohne Passwort)')"></option></template></select></template><span class="mono term-title" x-text="(termUsers.length > 1 ? '' : termUser) + (termUser ? '@' : '') + (s?.hostname || 'server')"></span><span class="sp"></span>
-          <span class="b" :class="{ok:termState==='open',warn:termState==='connecting'}" x-show="termState!=='idle'" x-text="{open:t('verbunden'),connecting:t('verbinde …'),closed:t('getrennt')}[termState]"></span>
+          <span class="b" :class="{plain:termState==='open',warn:termState==='connecting'}" x-show="termState!=='idle'" x-text="{open:t('verbunden'),connecting:t('verbinde …'),closed:t('getrennt')}[termState]"></span>
           <button class="btn sm" x-show="termState==='closed'" @click="termConnect()"><svg class="i"><use href="vendor/icons.svg#rotate-cw"/></svg><span x-text="t('Neu verbinden')"></span></button>
           <button class="btn sm icon ghost" @click="termSize(-1)" :disabled="termFont<=11" :title="t('Schrift kleiner')" :aria-label="t('Schrift kleiner')">A−</button><button class="btn sm icon ghost" @click="termSize(1)" :disabled="termFont>=20" :title="t('Schrift größer')" :aria-label="t('Schrift größer')">A+</button>
           <button class="btn sm icon ghost" @click="termFull=!termFull; $nextTick(()=>termRefit())" :title="termFull ? t('Vollbild beenden (Esc)') : t('Vollbild')" :aria-label="termFull ? t('Vollbild beenden') : t('Vollbild')"><svg class="i"><use :href="'vendor/icons.svg#'+(termFull ? 'minimize-2' : 'maximize-2')"/></svg></button></div>
         <div class="term" x-ref="term" x-show="termUser"></div>
+        <div class="term term-wait" x-show="!termUser && !termUsers.length"><svg class="i spin" x-show="!termErr"><use href="vendor/icons.svg#loader-circle"/></svg><div class="empty" x-show="termErr"><span x-text="termErr"></span><button class="btn sm" @click="openTerm()" x-text="t('Erneut versuchen')"></button></div></div>
         <div class="term-pick" x-show="!termUser && termUsers.length"><h2 x-text="t('Terminal öffnen als')"></h2>
           <div class="list"><template x-for="u in termUsers" :key="u.name"><button class="term-opt" @click="termPick(u.name)"><b class="mono" x-text="u.name"></b><span class="sub" x-text="u.password ? t('fragt nach dem Linux-Passwort') : t('Dienstkonto, ohne Passwort')"></span><svg class="i"><use href="vendor/icons.svg#chevron-right"/></svg></button></template></div></div></div></section>
 
       <section x-show="view==='power'">
-        <div class="card strip three">
-          <div><span class="k" x-text="t('Laufzeit')"></span><span class="val" x-text="s ? uptime(s.uptime) : '–'"></span><span class="sub" x-text="t('Gestartet ')+date(s?.info.boot)"></span></div>
-          <div><span class="k" x-text="t('Neustart erforderlich')"></span><span class="val" :class="{warn:s?.power?.reboot_required}" x-text="s?.power?.reboot_required ? t('Ja') : t('Nein')"></span><span class="sub" x-text="power?.reboot_pkgs?.length ? t('Wegen: ')+power.reboot_pkgs.join(', ') : t('Nach Kernel-Updates meist nötig')"></span></div>
-          <div><span class="k" x-text="t('Updates verfügbar')"></span><span class="val" x-text="power?.updates ?? '–'"></span><span class="sub" x-text="t('Stand des letzten apt-Laufs')"></span></div>
-        </div>
-        <div class="alert warn section" x-show="s?.power?.scheduled" style="margin-bottom:0"><svg class="i"><use href="vendor/icons.svg#clock"/></svg><span x-text="schedText()"></span><button class="btn sm ghost" @click="powerCancel()" x-text="t('Abbrechen')"></button></div>
-        <div class="card section"><template x-for="a in pwActs()" :key="a.k"><div class="entry act-row">
+        <div class="alert warn" x-show="s?.power?.scheduled"><svg class="i"><use href="vendor/icons.svg#clock"/></svg><span x-text="schedText()"></span><button class="btn sm ghost" @click="powerCancel()" x-text="t('Abbrechen')"></button></div>
+        <div class="card"><template x-for="a in pwActs()" :key="a.k"><div class="entry act-row">
           <div class="entry-main"><b x-text="a.title"></b><p class="sub" x-text="a.text"></p></div>
           <div class="act-ctl">
             <select x-model="pw[a.k].when" :aria-label="t('Zeitpunkt')"><option value="now" x-text="t('Sofort')"></option><option value="+1" x-text="t('In 1 Minute')"></option><option value="+5" x-text="t('In 5 Minuten')"></option><option value="+15" x-text="t('In 15 Minuten')"></option><option value="+30" x-text="t('In 30 Minuten')"></option><option value="+60" x-text="t('In 1 Stunde')"></option><option value="time" x-text="t('Zu einer Uhrzeit …')"></option></select>
@@ -493,9 +500,9 @@
 
 
       <section class="fw" x-show="view==='firewall'">
-        <div class="alert" x-show="fw.err"><svg class="i"><use href="vendor/icons.svg#triangle-alert"/></svg><span x-text="fw.err"></span></div>
-        <div class="card" x-show="!fw.st && !fw.err"><div class="skels" role="status" x-show="!fw.st && !fw.err" :aria-label="t('Prüfe Firewall …')"><i></i><i></i><i></i></div></div>
-        <template x-if="fw.st"><div>
+        <div class="alert" x-show="fw.err"><svg class="i"><use href="vendor/icons.svg#triangle-alert"/></svg><span x-text="fw.err"></span><button class="btn sm ghost" @click="loadFw()" x-text="t('Erneut versuchen')"></button></div>
+        <div role="status" x-show="!fw.st && !fw.err" :aria-label="t('Prüfe Firewall …')"><template x-for="(h,i) in skPage('firewall',[268,146])" :key="i"><div class="card skels" :class="{section:i}" :style="`height:${h}px`"><template x-for="n in h < 40 ? 0 : skN(h)" :key="n"><i></i></template></div></template></div>
+        <template x-if="fw.st"><div x-init="fadeIn($el)">
         <div class="card list">
           <template x-for="sv in (fw.svcs||[])" :key="sv.key"><div class="item" :class="{open: fw.sel===sv.key && fw.st.active}">
             <div class="row" :class="{still: !fw.st.active}" @click="fwSel(sv)">
@@ -556,15 +563,14 @@
 
 
       <section class="vmp" x-show="view==='vms'">
-        <div class="alert" x-show="vmErr"><svg class="i"><use href="vendor/icons.svg#triangle-alert"/></svg><span x-text="vmErr"></span></div>
-        <div class="card list">
-          <div class="skels" role="status" x-show="!vms && !vmErr" :aria-label="t('Lade virtuelle Maschinen …')"><i></i><i></i><i></i></div>
-          <div class="empty" x-show="vms && !vms.length"><span x-text="t('Noch keine virtuellen Maschinen.')"></span><button class="btn sm" @click="vmNewOpen()" x-text="t('Erste VM anlegen')"></button></div>
+        <div class="alert" x-show="vmErr"><svg class="i"><use href="vendor/icons.svg#triangle-alert"/></svg><span x-text="vmErr"></span><button class="btn sm ghost" @click="vmLoadAll()" x-text="t('Erneut versuchen')"></button></div>
+        <div class="card list" x-show="vms || !vmErr">
+          <div class="skels" role="status" x-show="!vms && !vmErr" :style="`height:${skH('vms',121)}px`" :aria-label="t('Lade virtuelle Maschinen …')"><template x-for="n in skN(skH('vms',121))" :key="n"><i></i></template></div>
+          <div class="empty" data-sk="vms" x-show="vms && !vms.length"><span x-text="t('Noch keine virtuellen Maschinen.')"></span><button class="btn sm" @click="vmNewOpen()" x-text="t('Erste VM anlegen')"></button></div>
           <template x-for="vm in (vms||[])" :key="vm.name"><div class="item" :class="{open: vmd.name===vm.name}">
             <div class="row" @click="vmOpen(vm)">
-              <span class="dot" :class="vmDot(vm.state)" aria-hidden="true"></span>
               <button type="button" class="row-main" @click.stop="vmOpen(vm)" :aria-expanded="vmd.name===vm.name"><b x-text="vm.name"></b>
-                <span class="meta"><span x-text="vmStateLabel(vm.state)"></span><span x-show="vm.cpus" x-text="vmCores(vm.cpus) + ' · ' + vmGb(vm.memory_mb) + ' GB'"></span><span x-show="vm.autostart" x-text="t('startet mit dem Server')"></span></span></button>
+                <span class="meta"><span :class="vmStateCls(vm.state)" x-text="vmStateLabel(vm.state)"></span><span x-show="vm.cpus" x-text="vmCores(vm.cpus) + ' · ' + vmGb(vm.memory_mb) + ' GB'"></span><span x-show="vm.autostart" x-text="t('startet mit dem Server')"></span></span></button>
               <div class="row-acts" @click.stop>
                 <span class="busy-ic" x-show="vmBusy[vm.name]"><svg class="i spin"><use href="vendor/icons.svg#loader-circle"/></svg></span>
                 <button class="btn sm" x-show="!vmIsRunning(vm)" :disabled="!!vmBusy[vm.name]" @click="runVm(vm,'start')" x-text="t('Starten')"></button>
@@ -572,21 +578,21 @@
                 <div class="pop-wrap">
                   <button class="btn sm icon ghost" @click="popToggle('vm:'+vm.name)" :aria-expanded="pop==='vm:'+vm.name" :aria-label="t('Mehr zu {n}',{n:vm.name})"><svg class="i"><use href="vendor/icons.svg#ellipsis"/></svg></button>
                   <div class="pop right" role="menu" x-show="pop==='vm:'+vm.name" @click.outside="pop=null" @keydown="popKey($event)" @keydown.escape="pop=null">
-                    <button x-show="vmIsRunning(vm)" :disabled="!!vmBusy[vm.name]" @click="pop=null;askVm(vm,'shutdown')"><svg class="i"><use href="vendor/icons.svg#power"/></svg><span x-text="t('Herunterfahren')"></span></button>
-                    <button x-show="vmIsRunning(vm)" :disabled="!!vmBusy[vm.name]" @click="pop=null;askVm(vm,'reboot')"><svg class="i"><use href="vendor/icons.svg#rotate-cw"/></svg><span x-text="t('Neustarten')"></span></button>
-                    <button :disabled="!!vmBusy[vm.name]" @click="pop=null;runVm(vm,vm.autostart?'autostart-off':'autostart-on')"><svg class="i"><use :href="'vendor/icons.svg#'+(vm.autostart?'check':'power')"/></svg><span x-text="t('Mit dem Server starten')"></span></button>
-                    <button :disabled="vmIsRunning(vm) || !vmHost?.can_clone" :title="vmIsRunning(vm) ? t('Nur bei ausgeschalteter VM') : ''" @click="pop=null;vmCloneOpen(vm)"><svg class="i"><use href="vendor/icons.svg#copy"/></svg><span x-text="t('Klonen …')"></span></button>
+                    <button x-show="vmIsRunning(vm)" :disabled="!!vmBusy[vm.name]" @click="pop=null;askVm(vm,'shutdown')"><span x-text="t('Herunterfahren')"></span></button>
+                    <button x-show="vmIsRunning(vm)" :disabled="!!vmBusy[vm.name]" @click="pop=null;askVm(vm,'reboot')"><span x-text="t('Neustarten')"></span></button>
+                    <button role="menuitemcheckbox" :aria-checked="!!vm.autostart" :disabled="!!vmBusy[vm.name]" @click="pop=null;runVm(vm,vm.autostart?'autostart-off':'autostart-on')"><span x-text="t('Mit dem Server starten')"></span><svg class="i" x-show="vm.autostart"><use href="vendor/icons.svg#check"/></svg></button>
+                    <button :disabled="vmIsRunning(vm) || !vmHost?.can_clone" :title="vmIsRunning(vm) ? t('Nur bei ausgeschalteter VM') : ''" @click="pop=null;vmCloneOpen(vm)"><span x-text="t('Klonen …')"></span></button>
                     <hr class="pop-sep">
-                    <button class="danger" x-show="vmIsRunning(vm)" :disabled="!!vmBusy[vm.name]" @click="pop=null;askVm(vm,'destroy')"><svg class="i"><use href="vendor/icons.svg#square"/></svg><span x-text="t('Sofort ausschalten')"></span></button>
-                    <button class="danger" :disabled="vmIsRunning(vm)" :title="vmIsRunning(vm) ? t('Nur bei ausgeschalteter VM') : ''" @click="pop=null;vmDeleteOpen(vm)"><svg class="i"><use href="vendor/icons.svg#trash-2"/></svg><span x-text="t('Löschen …')"></span></button>
+                    <button class="danger" x-show="vmIsRunning(vm)" :disabled="!!vmBusy[vm.name]" @click="pop=null;askVm(vm,'destroy')"><span x-text="t('Sofort ausschalten')"></span></button>
+                    <button class="danger" :disabled="vmIsRunning(vm)" :title="vmIsRunning(vm) ? t('Nur bei ausgeschalteter VM') : ''" @click="pop=null;vmDeleteOpen(vm)"><span x-text="t('Löschen …')"></span></button>
                   </div>
                 </div>
               </div>
               <svg class="i chev" aria-hidden="true"><use href="vendor/icons.svg#chevron-down"/></svg>
             </div>
             <template x-if="vmd.name===vm.name"><div class="row-detail">
-              <div class="skels" role="status" x-show="!vmd.info" :aria-label="t('Lade …')"><i></i><i></i></div>
-              <div x-show="vmd.info">
+              <div class="skels" role="status" x-show="!vmd.info" :style="`height:${skH('vmd',380)}px`" :aria-label="t('Lade …')"><template x-for="n in skN(skH('vmd',380))" :key="n"><i></i></template></div>
+              <div x-show="vmd.info" data-sk="vmd" x-transition:enter="in" x-transition:enter-start="in0">
                 <form class="vm-spec" @submit.prevent="vmSaveHw()">
                   <div><span class="k" x-text="t('Prozessor')"></span>
                     <span class="vm-v" x-show="!vmOff()" x-text="vmCores(vmd.info?.cpus)"></span>
@@ -622,7 +628,7 @@
                   <form class="vm-snap" @submit.prevent="vmSnap('create', vmd.snap.trim())">
                     <input x-model="vmd.snap" required maxlength="64" pattern="[A-Za-z0-9_][A-Za-z0-9_.\-]*" :placeholder="vmSnapName()" @focus="vmd.snap || (vmd.snap = vmSnapName())" autocomplete="off" spellcheck="false" :aria-label="t('Name des Snapshots')">
                     <button class="btn sm" :disabled="!!vmd.busy"><svg class="i spin" x-show="vmd.busy==='snap'"><use href="vendor/icons.svg#loader-circle"/></svg><span x-text="t('Snapshot erstellen')"></span></button></form></div>
-                <p class="sub " x-show="!(vmd.info?.snapshots||[]).length" x-text="t('Noch keine. Ein Snapshot vor Updates spart im Ernstfall viel Arbeit.')"></p>
+                <p class="sub" x-show="!(vmd.info?.snapshots||[]).length" x-text="t('Noch keine Snapshots.')"></p>
                 <template x-for="sn in (vmd.info?.snapshots||[])" :key="sn.name"><div class="entry">
                   <div class="entry-main"><b x-text="sn.name"></b> <span class="b" x-show="sn.current" x-text="t('aktuell')"></span> <span class="sub" x-text="vmWhen(sn.created)"></span></div>
                   <button class="btn sm ghost quiet" @click="vmSnap('revert', sn.name)" :disabled="!!vmd.busy" x-text="t('Zurücksetzen')"></button>
@@ -635,7 +641,7 @@
         <div class="card term-card vmc-card section" x-show="vmc.name" :class="{full: vmc.full}" @keydown.escape.window="!$event.target.closest('.vmc-screen') && (vmc.full=false)">
           <div class="term-bar">
             <span class="term-title" x-text="vmc.name"></span>
-            <span class="b" :class="{ok:vmc.state==='connected', warn:vmc.state==='connecting', err:vmc.state==='error'}" x-text="{connecting:t('verbinde …'), connected:t('verbunden'), closed:t('getrennt'), error:t('Fehler')}[vmc.state]||''"></span>
+            <span class="b" :class="{plain:vmc.state==='connected', warn:vmc.state==='connecting', err:vmc.state==='error'}" x-text="{connecting:t('verbinde …'), connected:t('verbunden'), closed:t('getrennt'), error:t('Fehler')}[vmc.state]||''"></span>
             <span class="sp"></span>
             <button class="btn sm ghost quiet" x-show="vmc.state==='connected'" @click="consoleCAD()" :title="t('Strg+Alt+Entf an die VM senden')" x-text="t('Strg+Alt+Entf')"></button>
             <button class="btn sm ghost quiet" x-show="vmc.state==='closed' || vmc.state==='error'" @click="openConsole({name: vmc.name})" x-text="t('Neu verbinden')"></button>
@@ -652,9 +658,9 @@
             <div class="pop-wrap">
               <button class="btn sm" @click="popToggle('isoadd')" :aria-expanded="pop==='isoadd'"><span x-text="t('ISO hinzufügen')"></span><svg class="i caret"><use href="vendor/icons.svg#chevron-down"/></svg></button>
               <div class="pop right" role="menu" x-show="pop==='isoadd'" @click.outside="pop=null" @keydown="popKey($event)" @keydown.escape="pop=null">
-                <button @click="pop=null;$refs.isopick.click()" :disabled="!!vmUp"><svg class="i"><use href="vendor/icons.svg#upload"/></svg><span x-text="t('Von diesem Computer hochladen')"></span></button>
-                <button @click="pop=null;vmFindOpen()"><svg class="i"><use href="vendor/icons.svg#folder"/></svg><span x-text="t('Vom Server oder externen Laufwerk')"></span></button>
-                <button @click="pop=null;vmDlOpen()"><svg class="i"><use href="vendor/icons.svg#download"/></svg><span x-text="t('Aus dem Internet laden')"></span></button>
+                <button @click="pop=null;$refs.isopick.click()" :disabled="!!vmUp"><span x-text="t('Von diesem Computer hochladen')"></span></button>
+                <button @click="pop=null;vmFindOpen()"><span x-text="t('Vom Server oder externen Laufwerk')"></span></button>
+                <button @click="pop=null;vmDlOpen()"><span x-text="t('Aus dem Internet laden')"></span></button>
               </div>
             </div></div>
           <input type="file" accept=".iso,application/x-iso9660-image,application/x-cd-image,application/octet-stream" hidden x-ref="isopick" @change="vmIsoPick($event)">
@@ -664,6 +670,8 @@
               <span class="sub wrap path" x-show="p.error" x-text="p.error"></span>
               <span class="meter" x-show="p.running" :class="{ind: p.pct==null}"><i :style="'width:'+(p.pct==null ? 40 : p.pct)+'%'"></i></span></div>
             <button class="btn sm ghost quiet" x-show="p.running && !!p.cancel" @click="p.cancel()" x-text="t('Abbrechen')"></button></div></template>
+          <div class="skels" role="status" x-show="!vmIsos && !errs.isos" :style="`height:${skH('isos',104)}px`" :aria-label="t('Lade …')"><template x-for="n in skN(skH('isos',104))" :key="n"><i></i></template></div>
+          <div class="empty" x-show="!vmIsos && errs.isos"><span x-text="errs.isos"></span><button class="btn sm" @click="vmLoadIsos()" x-text="t('Erneut versuchen')"></button></div>
           <p class="card-note" x-show="vmIsos && !vmIsos.length && !vmProgress().length" x-text="t('Noch keine. Füge ein Installationsabbild hinzu, um eine VM anzulegen.')"></p>
           <template x-for="i in (vmIsos||[])" :key="i.path"><div class="entry">
             <div class="entry-main"><span x-text="i.name"></span> <span class="sub" x-text="bytes(i.size)"></span>
@@ -675,11 +683,11 @@
 
 
       <section x-show="view==='tunnel'">
-        <div class="alert" x-show="tunnelErr"><svg class="i"><use href="vendor/icons.svg#triangle-alert"/></svg><span x-text="tunnelErr"></span></div>
-        <div class="card" x-show="!tunnel && !tunnelErr"><div class="skels" role="status" x-show="!tunnel && !tunnelErr" :aria-label="t('Prüfe VS Code Tunnel …')"><i></i><i></i><i></i></div></div>
-        <template x-if="tunnel"><div>
+        <div class="alert" x-show="tunnelErr"><svg class="i"><use href="vendor/icons.svg#triangle-alert"/></svg><span x-text="tunnelErr"></span><button class="btn sm ghost" @click="loadTunnel()" x-text="t('Erneut versuchen')"></button></div>
+        <div role="status" x-show="!tunnel && !tunnelErr" :aria-label="t('Prüfe VS Code Tunnel …')"><template x-for="(h,i) in skPage('tunnel',[222])" :key="i"><div class="card skels" :class="{section:i}" :style="`height:${h}px`"><template x-for="n in h < 40 ? 0 : skN(h)" :key="n"><i></i></template></div></template></div>
+        <template x-if="tunnel"><div x-init="fadeIn($el)">
           <div class="alert warn" x-show="tunnel.login"><svg class="i"><use href="vendor/icons.svg#key-round"/></svg><span><span x-text="t('Anmeldung erforderlich: Öffne')"></span> <b class="mono" x-text="tunnel.login?.url"></b> <span x-text="t('und gib den Code')"></span> <b class="mono" x-text="tunnel.login?.code"></b> <span x-text="t('ein.')"></span></span><button class="btn sm ghost" @click="copy(tunnel.login.code)" x-text="t('Code kopieren')"></button></div>
-          <div class="alert" x-show="tunnel.state==='disconnected'"><svg class="i"><use href="vendor/icons.svg#triangle-alert"/></svg><span x-text="t('Der Dienst läuft, aber es besteht keine Verbindung zu VS Code. „Neu verbinden“ startet ihn sauber neu.')"></span></div>
+          <div class="alert" x-show="tunnel.state==='disconnected'"><svg class="i"><use href="vendor/icons.svg#triangle-alert"/></svg><span x-text="t('Der Dienst läuft, hat aber keine Verbindung zu VS Code.')"></span></div>
           <dl class="card props">
             <dt x-text="t('Verbindung')"></dt><dd><span class="b" :class="tunnelBadge().cls"><svg class="i spin" x-show="tunnelBadge().spin"><use href="vendor/icons.svg#loader-circle"/></svg><span x-text="tunnelBadge().text"></span></span></dd>
             <dt x-text="t('Tunnelname')"></dt><dd x-text="tunnel.name||'–'"></dd>
@@ -694,6 +702,7 @@
 
 
       <section class="maint" x-show="view==='maintenance'">
+        <div role="status" x-show="!jobKnown" :aria-label="t('Lade …')"><template x-for="(h,i) in skPage('maintenance',[32,152])" :key="i"><div class="card skels" :class="{section:i}" :style="`height:${h}px`"><template x-for="n in h < 40 ? 0 : skN(h)" :key="n"><i></i></template></div></template></div>
         <div class="card job" :class="job?.status" x-show="jobVisible()">
           <div class="job-head">
             <svg class="i spin" x-show="job?.status==='running'"><use href="vendor/icons.svg#loader-circle"/></svg>
@@ -708,7 +717,7 @@
             <div class="job-meta">
               <ol class="steps" x-show="job && ['upgrade','install'].includes(job.action)">
                 <template x-for="st in [['download',t('Herunterladen')],['unpack',t('Entpacken')],['setup',t('Konfigurieren')]]" :key="st[0]">
-                  <li :class="stepState(job,st[0])"><span class="sd"></span><span x-text="st[1]"></span></li></template>
+                  <li :class="stepState(job,st[0])"><svg class="i" x-show="['done','fail'].includes(stepState(job,st[0]))" aria-hidden="true"><use :href="'vendor/icons.svg#'+(stepState(job,st[0])==='fail'?'x':'check')"/></svg><span x-text="st[1]"></span></li></template>
               </ol>
               <span class="sub" x-text="job?.pct!=null ? job.pct+' %' : ''"></span>
             </div>
@@ -719,25 +728,23 @@
           <pre class="output joblog" x-ref="joblog" x-show="jobLog" x-text="jobLines.join('\n') || t('Noch keine Ausgabe …')"></pre>
         </div>
 
-        <div class="seg tabs" role="tablist">
-          <button role="tab" :aria-selected="maintTab==='updates'" :class="{on:maintTab==='updates'}" @click="maintTab='updates'">Updates<small x-show="updates?.count" x-text="updates?.count"></small></button>
+        <div class="seg tabs" role="tablist" x-show="jobKnown">
+          <button role="tab" :aria-selected="maintTab==='updates'" :class="{on:maintTab==='updates'}" @click="maintTab='updates'">Updates<small x-show="updates ? updates.count : seenN('upd')" :class="{vh:!updates}" x-text="updates ? updates.count : seenN('upd')"></small></button>
           <button role="tab" :aria-selected="maintTab==='packages'" :class="{on:maintTab==='packages'}" @click="maintTab='packages'" x-text="t('Paketmanager')"></button>
         </div>
 
-        <div x-show="maintTab==='updates'">
-          <div class="alert" x-show="updErr"><svg class="i"><use href="vendor/icons.svg#triangle-alert"/></svg><span x-text="updErr"></span></div>
+        <div x-show="jobKnown && maintTab==='updates'">
+          <div class="alert" x-show="updErr"><svg class="i"><use href="vendor/icons.svg#triangle-alert"/></svg><span x-text="updErr"></span><button class="btn sm ghost" @click="loadUpdates()" x-text="t('Erneut versuchen')"></button></div>
           <div class="card">
-            <div class="card-head"><div><h2 x-text="!updates ? t('Prüfe Updates …') : updates.count ? updates.count+(updates.count===1 ? t(' Update verfügbar') : t(' Updates verfügbar')) : t('System ist aktuell')"></h2><div class="sub" x-text="upSub()"></div></div>
+            <div class="card-head"><div><h2 x-text="!updates ? (updErr ? 'Updates' : t('Prüfe Updates …')) : updates.count ? updates.count+(updates.count===1 ? t(' Update verfügbar') : t(' Updates verfügbar')) : t('System ist aktuell')"></h2><div class="sub" x-text="upSub() || '\u00a0'"></div></div>
               <div class="tools">
                 <button class="btn sm" :disabled="jobBusy()" @click="startJob('update')" :title="t('Lädt die aktuelle Paketliste von den Servern. Es wird nichts installiert.')"><svg class="i"><use href="vendor/icons.svg#rotate-cw"/></svg><span x-text="t('Paketliste aktualisieren')"></span></button>
-                <button class="btn sm primary" x-show="updates?.count" :disabled="jobBusy()" @click="askUpgrade()" :title="t('Installiert alle unten aufgelisteten Pakete in einem Durchgang. Es werden keine Pakete entfernt.')" x-text="t('{n} installieren',{n:updates?.count||0})"></button>
+                <button class="btn sm primary" x-show="updates ? updates.count : seenN('upd') && !updErr" :class="{vh:!updates}" :disabled="jobBusy()" @click="askUpgrade()" :title="t('Installiert alle unten aufgelisteten Pakete in einem Durchgang. Es werden keine Pakete entfernt.')" x-text="t('{n} installieren',{n:updates ? updates.count : seenN('upd')})"></button>
               </div></div>
-          </div>
-          <div class="card section" x-show="updates && updates.count">
-            <div class="card-head"><h2 x-text="t('Das wird aktualisiert')"></h2>
-              <div class="tools"><div class="searchbox"><svg class="i"><use href="vendor/icons.svg#search"/></svg><input x-ref="upq" type="text" :placeholder="t('Update filtern …')" :aria-label="t('Update filtern …')" x-model="upQ" autocomplete="off" spellcheck="false"><button class="clear" x-show="upQ" @click="upQ='';$refs.upq.focus()" :aria-label="t('Filter leeren')"><svg class="i"><use href="vendor/icons.svg#x"/></svg></button></div>
-                <select x-model.number="upLimit" :aria-label="t('Anzahl')"><option value="10" x-text="t('10 anzeigen')"></option><option value="20" x-text="t('20 anzeigen')"></option><option value="50" x-text="t('50 anzeigen')"></option><option value="0" x-text="t('Alle anzeigen')"></option></select>
-              </div></div>
+            <div class="skels" role="status" x-show="!updates && !updErr && seenN('upd',1)" :style="`height:${skH('updates',88)}px`" :aria-label="t('Prüfe Updates …')"><template x-for="n in skN(skH('updates',88))" :key="n"><i></i></template></div>
+            <div data-sk="updates" x-show="updates && updates.count" x-transition:enter="in" x-transition:enter-start="in0">
+            <div class="pm-bar" x-show="updates?.count>10"><div class="searchbox"><svg class="i"><use href="vendor/icons.svg#search"/></svg><input x-ref="upq" type="text" :placeholder="t('Update filtern …')" :aria-label="t('Update filtern …')" x-model="upQ" autocomplete="off" spellcheck="false"><button class="clear" x-show="upQ" @click="upQ='';$refs.upq.focus()" :aria-label="t('Filter leeren')"><svg class="i"><use href="vendor/icons.svg#x"/></svg></button></div>
+                <select x-model.number="upLimit" :aria-label="t('Anzahl')"><option value="10" x-text="t('10 anzeigen')"></option><option value="20" x-text="t('20 anzeigen')"></option><option value="50" x-text="t('50 anzeigen')"></option><option value="0" x-text="t('Alle anzeigen')"></option></select></div>
             <div class="tw" x-show="upAll().length"><table class="rt"><thead><tr><th x-text="t('Paket')"></th><th x-text="t('Installiert')"></th><th x-text="t('Neue Version')"></th><th x-text="t('Quelle')"></th><th></th></tr></thead><tbody>
               <template x-for="u in upRows()" :key="u.name"><tr>
                 <td class="full-m"><b x-text="u.name"></b> <span class="b warn" x-show="u.security" x-text="t('Sicherheit')"></span></td>
@@ -748,10 +755,11 @@
               </tr></template></tbody></table></div>
             <p class="empty" x-show="!upAll().length" x-text="t('Kein Update passt zum Filter.')"></p>
             <p class="card-foot" x-show="upAll().length>upRows().length"><span x-text="t('Es werden {a} von {b} angezeigt. ',{a:upRows().length,b:upAll().length})"></span><button class="linkbtn inline underline" @click="upLimit=0" x-text="t('Alle anzeigen')"></button></p>
+            </div>
           </div>
         </div>
 
-        <div class="card" x-show="maintTab==='packages'">
+        <div class="card" x-show="jobKnown && maintTab==='packages'">
           <form class="pm-bar" @submit.prevent="searchPackages()">
               <div class="searchbox"><svg class="i"><use href="vendor/icons.svg#search"/></svg><input x-model="pk.q" :placeholder="pk.scope==='installed' ? t('Installierte Pakete filtern (leer = alle) …') : t('Paketname oder Stichwort, z. B. htop …')" autocomplete="off" spellcheck="false" :aria-label="t('Paketsuche')"></div>
             <button class="btn primary" :disabled="pk.busy"><svg class="i spin" x-show="pk.busy"><use href="vendor/icons.svg#loader-circle"/></svg><span x-text="t('Suchen')"></span></button>
@@ -763,13 +771,13 @@
             <div class="opt"><select x-model="pk.sort" :aria-label="t('Sortieren')"><option value="rel" x-text="t('Relevanz')"></option><option value="name">Name A–Z</option></select>
               <select x-model.number="pk.limit" :aria-label="t('Anzeigen')"><option value="20" x-text="t('20 Ergebnisse')"></option><option value="50" x-text="t('50 Ergebnisse')"></option><option value="100" x-text="t('100 Ergebnisse')"></option><option value="0" x-text="t('Alle')"></option></select></div>
           </div>
-          <div class="pm-grid">
+          <div class="pm-grid" :class="{two:pk.sel}">
             <div class="pm-list">
               <div class="alert" x-show="pk.err"><svg class="i"><use href="vendor/icons.svg#triangle-alert"/></svg><span x-text="pk.err"></span></div>
               <div class="empty" x-show="pk.res===null && !pk.busy && !pk.err" x-text="t('Suche nach einem Paket oder wähle „Installiert“, um installierte Pakete zu durchsuchen.')"></div>
-              <div class="skels" role="status" x-show="pk.busy && pk.res===null" :aria-label="t('Suche …')"><i></i><i></i><i></i><i></i><i></i></div>
+              <div class="skels" role="status" x-show="pk.busy && pk.res===null" :style="`height:${skH('pk',408)}px`" :aria-label="t('Suche …')"><template x-for="n in skN(skH('pk',408))" :key="n"><i></i></template></div>
               <div class="empty" x-show="pk.res!==null && !pk.res.length" x-text="t('Keine Pakete gefunden.')"></div>
-              <div x-show="pk.res && pk.res.length">
+              <div :class="{dim:pk.busy}" x-show="pk.res && pk.res.length" x-transition:enter="in" x-transition:enter-start="in0">
                 <div class="sub pm-count" x-text="pkCount()"></div>
                 <div class="tw"><table class="pk"><tbody>
                   <template x-for="r in pkRows()" :key="r.name"><tr :class="{sel:pk.sel===r.name}" @click="openPackage(r.name)">
@@ -779,13 +787,13 @@
                 <p class="card-foot" x-show="pk.limit && pkAll().length>pk.limit"><button class="linkbtn inline" @click="pk.limit=0" x-text="t('Alle {n} anzeigen',{n:pkAll().length})"></button></p>
               </div>
             </div>
-            <div class="pm-detail" id="pk-detail" :class="{'no-sel':!pk.sel}">
-              <div class="empty pm-ph" x-show="!pk.sel"><span x-text="t('Wähle ein Paket aus der Liste, um Details zu sehen.')"></span></div>
-              <div class="skels" role="status" x-show="pk.sel && pk.infoBusy" :aria-label="t('Lade Details …')"><i></i><i></i><i></i><i></i></div>
+            <div class="pm-detail" id="pk-detail" x-show="pk.sel">
+              <div class="skels" role="status" x-show="pk.sel && pk.infoBusy && !pk.info" :style="`height:${skH('pkd',340)}px`" :aria-label="t('Lade Details …')"><template x-for="n in skN(skH('pkd',340))" :key="n"><i></i></template></div>
               <div class="alert" x-show="pk.sel && pk.infoErr"><svg class="i"><use href="vendor/icons.svg#triangle-alert"/></svg><span x-text="pk.infoErr"></span></div>
-              <template x-if="pk.sel && pk.info && !pk.infoBusy"><div>
+              <template x-if="pk.sel && pk.info"><div data-sk="pkd" :class="{dim:pk.infoBusy}" x-init="fadeIn($el)">
                 <div class="pd-head"><div style="min-width:0"><h2 x-text="pk.info.name"></h2><div class="sub wrap" x-text="pk.info.summary"></div></div>
-                  <span class="b" :class="{ok:pkState(pk.info)==='installed',warn:pkState(pk.info)==='update'}" x-text="{none:t('Nicht installiert'),installed:t('Installiert'),update:t('Update verfügbar')}[pkState(pk.info)]"></span></div>
+                  <span class="b" :class="pkState(pk.info)==='update' ? 'warn' : 'plain'" x-text="{none:t('Nicht installiert'),installed:t('Installiert'),update:t('Update verfügbar')}[pkState(pk.info)]"></span>
+                  <button class="tx" @click="pk.sel=''" :aria-label="t('Schließen')" :title="t('Schließen')"><svg class="i"><use href="vendor/icons.svg#x"/></svg></button></div>
                 <p class="pd-desc" x-show="pk.info.description" x-text="pk.info.description"></p>
                 <dl class="kv">
                   <dt x-text="t('Neueste Version')"></dt><dd x-text="pk.info.version||'–'"></dd>
@@ -797,8 +805,8 @@
                 </dl>
                 <div class="pd-deps" x-show="pk.info.depends.length"><div class="k" x-text="t('Benötigt')"></div><div class="chips"><template x-for="d in pk.info.depends" :key="d"><button class="chip" @click="openPackage(d)" x-text="d"></button></template></div></div>
                 <div class="pd-acts">
-                  <button class="btn sm primary" x-show="pkState(pk.info)!=='installed'" :disabled="jobBusy() || !!pk.prev" @click="previewPackage('install')"><svg class="i spin" x-show="pk.prev==='install'"><use href="vendor/icons.svg#loader-circle"/></svg><span x-text="pkState(pk.info)==='update' ? t('Aktualisieren|Paket') : t('Installieren')"></span></button>
-                  <button class="btn sm danger" x-show="pkState(pk.info)!=='none'" :disabled="jobBusy() || !!pk.prev" @click="previewPackage('remove')"><svg class="i spin" x-show="pk.prev==='remove'"><use href="vendor/icons.svg#loader-circle"/></svg><span x-text="t('Entfernen')"></span></button>
+                  <button class="btn sm primary" x-show="pkState(pk.info)!=='installed'" :disabled="jobBusy() || !!pk.prev || pk.infoBusy" @click="previewPackage('install')"><svg class="i spin" x-show="pk.prev==='install'"><use href="vendor/icons.svg#loader-circle"/></svg><span x-text="pkState(pk.info)==='update' ? t('Aktualisieren|Paket') : t('Installieren')"></span></button>
+                  <button class="btn sm danger" x-show="pkState(pk.info)!=='none'" :disabled="jobBusy() || !!pk.prev || pk.infoBusy" @click="previewPackage('remove')"><svg class="i spin" x-show="pk.prev==='remove'"><use href="vendor/icons.svg#loader-circle"/></svg><span x-text="t('Entfernen')"></span></button>
                 </div>
                 <p class="sub" style="margin-top:12px" x-show="jobBusy()" x-text="t('Eine andere Wartungsaktion läuft gerade, bitte kurz warten.')"></p>
               </div></template>
@@ -808,8 +816,9 @@
       </section>
 
       <section x-show="view==='users'"><div class="card">
-        <div class="skels" role="status" x-show="!users" :aria-label="t('Lade …')"><i></i><i></i><i></i></div>
-        <div class="tw" x-show="users"><table class="rt"><thead><tr><th x-text="t('Benutzer|Spalte')"></th><th x-text="t('Rolle')"></th><th x-text="t('Zuletzt angemeldet')"></th><th x-text="t('Angelegt')"></th><th></th></tr></thead><tbody>
+        <div class="skels" role="status" x-show="!users && !errs.users" :style="`height:${skH('users',91)}px`" :aria-label="t('Lade …')"><template x-for="n in skN(skH('users',91))" :key="n"><i></i></template></div>
+        <div class="empty" x-show="!users && errs.users"><span x-text="errs.users"></span><button class="btn sm" @click="loadUsers()" x-text="t('Erneut versuchen')"></button></div>
+        <div class="tw" data-sk="users" x-show="users" x-transition:enter="in" x-transition:enter-start="in0"><table class="rt"><thead><tr><th x-text="t('Benutzer|Spalte')"></th><th x-text="t('Rolle')"></th><th x-text="t('Zuletzt angemeldet')"></th><th x-text="t('Angelegt')"></th><th></th></tr></thead><tbody>
           <template x-for="u in users" :key="u.id"><tr>
             <td class="full-m"><b x-text="u.username"></b> <span class="muted" x-show="u.id===user?.id" x-text="t('(du)')"></span></td>
             <td :data-l="t('Rolle')"><select :value="u.role" :aria-label="t('Rolle')" @change="setRole(u,$event.target.value,$event.target)"><option>viewer</option><option>operator</option><option>admin</option></select></td>
@@ -821,9 +830,10 @@
       </section>
 
       <section x-show="view==='audit'"><div class="card">
-        <div class="skels" role="status" x-show="!audit" :aria-label="t('Lade …')"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        <div class="skels" role="status" x-show="!audit && !errs.audit" :style="`height:${skH('audit',500)}px`" :aria-label="t('Lade …')"><template x-for="n in skN(skH('audit',500))" :key="n"><i></i></template></div>
+        <div class="empty" x-show="!audit && errs.audit"><span x-text="errs.audit"></span><button class="btn sm" @click="loadAudit()" x-text="t('Erneut versuchen')"></button></div>
         <div class="empty" x-show="audit && !audit.length" x-text="t('Noch keine Einträge.')"></div>
-        <div class="tw" x-show="audit && audit.length"><table class="rt"><thead><tr><th x-text="t('Zeit')"></th><th x-text="t('Benutzer|Spalte')"></th><th x-text="t('Aktion')"></th><th x-text="t('Ergebnis')"></th><th>Details</th></tr></thead><tbody>
+        <div class="tw" data-sk="audit" x-show="audit && audit.length" x-transition:enter="in" x-transition:enter-start="in0"><table class="rt"><thead><tr><th x-text="t('Zeit')"></th><th x-text="t('Benutzer|Spalte')"></th><th x-text="t('Aktion')"></th><th x-text="t('Ergebnis')"></th><th>Details</th></tr></thead><tbody>
           <template x-for="a in audit" :key="a.id"><tr>
             <td class="muted nw" x-text="a.ts"></td><td x-text="a.username||'–'"></td><td x-text="actLabel(a.action)"></td>
             <td><span class="b" :class="resCls(a.result)" x-text="resLabel(a.result)"></span></td><td class="muted wrap full-m" x-text="a.detail"></td>
@@ -834,17 +844,17 @@
   </div>
 </div>
 
-<div class="modal-bg" x-show="dlg.kind" :class="dlg.kind || 'closing'" x-transition.opacity.duration.120ms @click.self="dlgClose()" @keydown.escape.window="dlg.kind && dlgClose()"><div class="modal" :class="{wide:dlg.kind==='preview'||dlg.kind==='edit'}" role="dialog" aria-modal="true" @keydown.tab="dlgTab($event)">
+<div class="modal-bg" x-cloak x-show="dlg.kind" :class="dlg.kind || 'closing'" x-transition.opacity.duration.120ms @click.self="dlgClose()" @keydown.escape.window="dlg.kind && dlgClose()"><div class="modal" :class="{wide:dlg.kind==='preview'||dlg.kind==='edit', saving}" role="dialog" aria-modal="true" @keydown.tab="dlgTab($event)">
   <button type="button" class="modal-x" @click="dlgClose()" :aria-label="t('Schließen')"><svg class="i"><use href="vendor/icons.svg#x"/></svg></button>
   <div x-show="dlg.kind==='confirm'"><h2 x-text="dlg.title"></h2><p class="muted dtext" x-text="dlg.text"></p>
     <input x-show="dlg.need" x-model="dlg.typed" @keydown.enter="confirmOk()" :placeholder="t('Zur Bestätigung „{n}“ eingeben',{n:dlg.need})" style="margin-top:16px" autocomplete="off" spellcheck="false">
     <div class="modal-acts"><button class="btn" data-cancel @click="dlg={kind:null}" x-text="t('Abbrechen')"></button><button class="btn" :class="dlg.danger ? 'danger solid' : 'primary'" :disabled="!!dlg.need && dlg.typed.trim().toLowerCase() !== dlg.need.toLowerCase()" @click="confirmOk()" x-text="dlg.ok"></button></div></div>
   <div x-show="dlg.kind==='preview'"><template x-if="dlg.kind==='preview'"><div>
     <h2 class="pv-title" x-text="dlg.name"></h2>
-    <template x-if="dlg.pk==='video'"><video class="pv-media" controls autoplay playsinline preload="metadata" :src="dlg.url"></video></template>
+    <template x-if="dlg.pk==='video'"><div class="pv-box"><video class="pv-media" controls autoplay playsinline preload="metadata" :src="dlg.url"></video></div></template>
     <template x-if="dlg.pk==='audio'"><audio class="pv-audio" controls autoplay :src="dlg.url"></audio></template>
-    <template x-if="dlg.pk==='image'"><img class="pv-media" :src="dlg.url" :alt="dlg.name"></template>
-    <template x-if="dlg.pk==='text'"><pre class="pv-text" x-text="dlg.text"></pre></template>
+    <template x-if="dlg.pk==='image'"><div class="pv-box"><svg class="i spin" x-show="!dlg.loaded"><use href="vendor/icons.svg#loader-circle"/></svg><img class="pv-media" :src="dlg.url" :alt="dlg.name" x-show="!dlg.bad" @load="dlg.loaded=true" @error="dlg.loaded=dlg.bad=true"><p class="pv-bad" x-show="dlg.bad" x-text="t('Vorschau nicht verfügbar.')"></p></div></template>
+    <template x-if="dlg.pk==='text'"><div class="pv-tx"><svg class="i spin" x-show="!dlg.loaded"><use href="vendor/icons.svg#loader-circle"/></svg><pre class="pv-text" x-text="dlg.text"></pre></div></template>
     <p class="hint-text" x-show="dlg.pk==='video'" x-text="t('Startet das Video nicht (z. B. MKV oder HEVC), den Ordner als Netzwerkfreigabe teilen und mit VLC öffnen.')"></p>
     <div class="modal-acts"><span class="sub sp" x-text="bytes(dlg.size)"></span><a class="btn" :href="dlg.dl" x-text="t('Herunterladen')"></a><button class="btn primary" @click="dlg={kind:null}" x-text="t('Schließen')"></button></div></div></template></div>
   <form x-show="dlg.kind==='place'" @submit.prevent="placeSubmit()"><h2 x-text="dlg.title"></h2>
@@ -865,10 +875,10 @@
     <div class="pk-bar"><button type="button" class="btn sm icon" :disabled="!pickCanUp()" @click="pickUp()" :title="t('Übergeordneter Ordner')" :aria-label="t('Übergeordneter Ordner')"><svg class="i"><use href="vendor/icons.svg#chevron-left"/></svg></button>
       <span class="pk-crumbs"><template x-for="(c,i) in pickCrumbs()" :key="c.path"><span><span x-show="i" class="muted"> / </span><button type="button" class="linkbtn inline" @click="pickGo(c.path)" x-text="c.label"></button></span></template></span></div>
     <div class="pk-list">
-      <div class="empty" x-show="fpk.busy"><svg class="i spin"><use href="vendor/icons.svg#loader-circle"/></svg></div>
+      <div class="empty" x-show="fpk.busy && !fpk.dirs.length"><svg class="i spin"><use href="vendor/icons.svg#loader-circle"/></svg></div>
       <p class="sub" x-show="fpk.err" x-text="fpk.err"></p>
       <p class="sub" x-show="!fpk.busy && !fpk.err && !fpk.dirs.length" x-text="t('Keine Unterordner')"></p>
-      <template x-for="d in fpk.dirs" :key="d.path"><button type="button" class="pk-item" :disabled="fpk.paths.includes(d.path)" @click="pickGo(d.path)"><svg class="i"><use href="vendor/icons.svg#folder"/></svg><span x-text="d.name"></span><svg class="i muted"><use href="vendor/icons.svg#chevron-right"/></svg></button></template>
+      <template x-for="d in fpk.dirs" :key="d.path"><button type="button" class="pk-item" :class="{dim:fpk.busy}" :disabled="fpk.paths.includes(d.path)" @click="pickGo(d.path)"><svg class="i"><use href="vendor/icons.svg#folder"/></svg><span x-text="d.name"></span><svg class="i muted"><use href="vendor/icons.svg#chevron-right"/></svg></button></template>
     </div>
     <p class="hint-text" x-show="fpk.path && fpk.writable===false" x-text="t('In diesen Ordner darf der Dienst nicht schreiben.')"></p>
     <div class="modal-acts"><button type="button" class="btn" :disabled="!fpk.path || fpk.writable===false" @click="pickNewFolder()"><svg class="i"><use href="vendor/icons.svg#folder-plus"/></svg><span x-text="t('Neuer Ordner')"></span></button><span class="sp"></span>
@@ -947,7 +957,7 @@
     <h2 x-text="f.dir?t('Download-Link erstellen'):t('Datei teilen')"></h2><p class="muted dtext" x-text="f.path"></p>
     <label for="link-hours" x-text="t('Gültig für')"></label><select id="link-hours" x-model.number="f.hours"><option value="1" x-text="t('1 Stunde')"></option><option value="24" x-text="t('1 Tag')"></option><option value="168" x-text="t('7 Tage')"></option><option value="720" x-text="t('30 Tage')"></option><option value="0" x-text="t('Unbegrenzt')"></option></select>
     <label x-text="t('Passwort (optional)')"></label><input type="password" x-model="f.password" minlength="6" maxlength="128" autocomplete="new-password" :placeholder="t('Leer lassen: kein Passwort')">
-    <p class="hint-text" x-text="t(f.dir ? t('Wer den Link kennt, kann den Ordner als ZIP laden. Der Link funktioniert nur im Heimnetz oder VPN, und das Gerät muss dem Zertifikat des Servers vertrauen.') : t('Wer den Link kennt, kann die Datei laden. Der Link funktioniert nur im Heimnetz oder VPN, und das Gerät muss dem Zertifikat des Servers vertrauen.'))"></p>
+    <p class="hint-text" x-text="f.dir ? t('Wer den Link kennt, kann den Ordner als ZIP laden. Der Link funktioniert nur im Heimnetz oder VPN, und das Gerät muss dem Zertifikat des Servers vertrauen.') : t('Wer den Link kennt, kann die Datei laden. Der Link funktioniert nur im Heimnetz oder VPN, und das Gerät muss dem Zertifikat des Servers vertrauen.')"></p>
     <div class="modal-acts"><button type="button" class="btn" @click="dlg={kind:null}" x-text="t('Abbrechen')"></button><button class="btn primary" :disabled="f.busy" x-text="t('Link erstellen')"></button></div></div></template>
     <template x-if="dlg.kind==='link' && f.url"><div><h2 class="qr-title" x-text="f.title || t('Link erstellt')"></h2>
       <template x-if="qrPath(f.url)"><div class="qr"><svg :view-box.camel="qrPath(f.url).box" role="img" :aria-label="t('QR-Code zum Link')" shape-rendering="crispEdges"><path :d="qrPath(f.url).d"/></svg></div></template>
@@ -963,7 +973,8 @@
   <form x-show="dlg.kind==='user'" @submit.prevent="saveUser()"><h2 x-text="t('Benutzer anlegen')"></h2>
     <label x-text="t('Benutzername')"></label><input x-model="f.username" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]+" autocomplete="off">
     <label x-text="t('Passwort (mind. 10 Zeichen)')"></label><input type="password" x-model="f.password" required minlength="10" autocomplete="new-password">
-    <label x-text="t('Rolle')"></label><select x-model="f.role"><option>viewer</option><option>operator</option><option>admin</option></select>
+    <label x-text="t('Rolle')"></label><select x-model="f.role" aria-describedby="role-h"><option>viewer</option><option>operator</option><option>admin</option></select>
+    <p class="hint-text" id="role-h" x-text="{viewer:t('Darf nur ansehen, ohne Dateien.'),operator:t('Darf Dateien, Services und Energie bedienen.'),admin:t('Darf alles.')}[f.role]||''"></p>
     <div class="modal-acts"><button type="button" class="btn" @click="dlg={kind:null}" x-text="t('Abbrechen')"></button><button class="btn primary" x-text="t('Anlegen')"></button></div></form>
   <form x-show="dlg.kind==='vmnew'" @submit.prevent="vmCreate()" class="vmn"><template x-if="dlg.kind==='vmnew'"><div>
     <h2 x-text="t('Neue virtuelle Maschine')"></h2>
@@ -1039,25 +1050,23 @@
     <label x-text="t('Neues Passwort (mind. 10 Zeichen)')"></label><input type="password" x-model="f.new_password" required minlength="10" autocomplete="new-password">
     <div class="modal-acts"><button type="button" class="btn" @click="dlg={kind:null}" x-text="t('Abbrechen')"></button><button class="btn primary" x-text="t('Ändern')"></button></div></form>
 </div></div>
-<div class="overlay" x-show="offline" x-transition.opacity><div class="ov-card">
+<div class="overlay" x-cloak x-show="offline" x-transition.opacity><div class="ov-card">
   <svg class="i" :class="{spin:offline?.mode==='reboot'}"><use :href="'vendor/icons.svg#'+(offline?.mode==='reboot'?'loader-circle':'power')"/></svg>
   <h2 x-text="offline?.mode==='reboot' ? t('Server startet neu …') : t('Server fährt herunter')"></h2>
   <p class="muted" x-text="offline?.mode==='reboot' ? t('Die Seite lädt automatisch neu, sobald der Server wieder erreichbar ist.') : t('Zum Einschalten brauchst du das Gerät selbst oder Wake-on-LAN. Die Seite lädt automatisch neu, sobald er wieder antwortet.')"></p>
   <button class="btn" @click="location.reload()" x-text="t('Seite neu laden')"></button></div></div>
-<div class="sess-warn" x-show="user && sess.warn" role="alert"><svg class="i"><use href="vendor/icons.svg#clock"/></svg><span x-text="t('Wegen Inaktivität wirst du in {t} abgemeldet.',{t:Math.floor(sess.left/60)+':'+String(sess.left%60).padStart(2,'0')})"></span><button class="btn sm primary" @click="sessionRefresh()" x-text="t('Angemeldet bleiben')"></button></div>
-<div class="tx-wrap" x-show="user && tx.items.length">
+<div class="sess-warn" x-cloak x-show="user && sess.warn" role="alert"><svg class="i"><use href="vendor/icons.svg#clock"/></svg><span x-text="t('Wegen Inaktivität wirst du in {t} abgemeldet.',{t:Math.floor(sess.left/60)+':'+String(sess.left%60).padStart(2,'0')})"></span><button class="btn sm primary" @click="sessionRefresh()" x-text="t('Angemeldet bleiben')"></button></div>
+<div class="tx-wrap" x-cloak x-show="user && tx.items.length">
   <div class="tx-panel" x-show="tx.open" x-transition:enter="tx-in" x-transition:enter-start="tx-from" x-transition:leave="tx-out" x-transition:leave-end="tx-from" role="region" :aria-label="t('Übertragungen')">
     <div class="tx-head">
-      <div class="tx-title"><b x-text="t('Übertragungen')"></b><div class="tx-sum" x-text="txSummary()"></div></div>
+      <b x-text="t('Übertragungen')"></b>
       <div class="tx-head-acts">
         <button class="btn sm" x-show="txHasActive()" @click="txCancelAll()" x-text="t('Alle abbrechen')"></button>
         <button class="btn sm" x-show="tx.items.some(g=>!txActive(g))" @click="txClearDone()" x-text="t('Fertige entfernen')"></button>
-        <button class="tx" @click="tx.open=false" :aria-label="t('Minimieren')" :title="t('Minimieren')"><svg class="i"><use href="vendor/icons.svg#chevron-down"/></svg></button>
       </div>
     </div>
-    <div class="tx-tabs"><div class="seg fill" role="group"><template x-for="tb in [['all',t('Alle')],['up','Uploads'],['down','Downloads']]" :key="tb[0]"><button :class="{on:tx.tab===tb[0]}" @click="tx.tab=tb[0]" x-text="t(tb[1])"></button></template></div></div>
     <div class="tx-list">
-      <template x-for="g in txShown()" :key="g.id"><div class="tx-item" :class="g.state">
+      <template x-for="g in tx.items" :key="g.id"><div class="tx-item" :class="g.state">
         <svg class="i tx-ic"><use :href="'vendor/icons.svg#'+txIcon(g)"/></svg>
         <div class="tx-main">
           <div class="tx-name" x-text="g.name" :title="g.name"></div>
@@ -1075,13 +1084,11 @@
           <button class="tx" x-show="!txActive(g)" @click="txRemove(g)" :title="t('Entfernen')" :aria-label="t('Entfernen')"><svg class="i"><use href="vendor/icons.svg#x"/></svg></button>
         </div>
       </div></template>
-      <div class="empty" x-show="!txShown().length" x-text="t('Keine Übertragungen in dieser Ansicht')"></div>
     </div>
   </div>
-  <button class="tx-fab" :class="{active:txHasActive()}" @click="tx.open=!tx.open" :title="txSummary()" :aria-label="t('Übertragungen: ')+txSummary()" aria-haspopup="true">
-    <svg class="ring" viewBox="0 0 44 44" aria-hidden="true"><circle cx="22" cy="22" r="19" class="bg"/><circle cx="22" cy="22" r="19" class="fg" :stroke-dasharray="(txOverall()*1.194)+' 119.4'"/></svg>
-    <svg class="i"><use :href="'vendor/icons.svg#'+(txHasActive()?'arrow-up-down':'check')"/></svg>
-    <span class="tx-badge" x-show="txActiveCount()>0" x-text="txActiveCount()"></span>
+  <button class="tx-bar" @click="tx.open=!tx.open" :aria-expanded="tx.open" :aria-label="t('Übertragungen: ')+txSummary()">
+    <span x-text="txSummary()"></span><svg class="i" :class="{up:!tx.open}"><use href="vendor/icons.svg#chevron-down"/></svg>
+    <span class="tx-line" x-show="txHasActive()"><i :style="'width:'+txOverall()+'%'"></i></span>
   </button>
 </div>
 <div id="sonner-root"></div>

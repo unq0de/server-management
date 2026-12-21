@@ -4,7 +4,7 @@ any JavaScript exception, Alpine expression error, console error or failed API c
 
 Chrome: $SM_TEST_CHROME, a Playwright headless shell in ~/.cache/ms-playwright, or chromium/google-chrome on PATH.
 Skipped when none is found."""
-import asyncio, base64, glob, json, os, pwd, shutil, socket, subprocess, tempfile, threading, time, urllib.request
+import asyncio, base64, contextlib, glob, json, os, pwd, shutil, socket, subprocess, tempfile, threading, time, urllib.request
 from pathlib import Path
 import pytest
 from conftest import ADMIN_ONLY, ADMIN_PW, CONF, FAKE, ISO_DIR, ROOT, STORAGE
@@ -325,7 +325,7 @@ async def shares_page(b, out):
         await b.until(f"{APP}.f.dirs.length > 0")
         await fill("#shr-path", str(ADMIN_ONLY) + "/")
         await b.until(f"{APP}.f.dirsOf === {json.dumps(str(ADMIN_ONLY) + '/')}")
-        assert "private.txt" in await b.js(shown)
+        await b.until(f"{shown}.includes('private.txt')")  # the list is drawn a moment after the data arrives
         await fill("#shr-path", str(ADMIN_ONLY / "private.txt"))
         await b.until("!!document.querySelector('#shr-hours')")
         await fill("#shr-path", str(STORAGE / "e2e" / "isos"))
@@ -472,7 +472,9 @@ async def controls(b):
     await b.js(f"{APP}.toggleTheme(); {APP}.pw.reboot.when = 'now'")
 
 
-async def scenario(base, out):
+@contextlib.asynccontextmanager
+async def session(base):
+    """Headless Chrome with the sign-in page open."""
     prof = tempfile.mkdtemp(prefix="sm-chrome-")
     s = socket.socket(); s.bind(("127.0.0.1", 0)); dport = s.getsockname()[1]; s.close()
     proc = subprocess.Popen([CHROME, f"--remote-debugging-port={dport}", "--no-sandbox", "--headless=new", "--lang=de-DE", f"--user-data-dir={prof}",
@@ -493,106 +495,8 @@ async def scenario(base, out):
             await b.cmd("Page.navigate", url=base + "/")
             await b.until("!!window.Alpine && !!document.querySelector('#u')")
             await asyncio.sleep(0.3)
-            first = await b.js("[document.documentElement.lang, i18n.state.lang, document.querySelector('label[for=u]').textContent]")
-            assert first == ["en", "en", "Username"], first
-            await b.js("localStorage.setItem('lang','de'); i18n.set('de')")
-            for pw, expect_ok in (("falsch-falsch", False), (ADMIN_PW, True)):
-                await b.js(f"""(() => {{ const u = document.querySelector('#u'), p = document.querySelector('#p');
-                    u.value = 'admin'; u.dispatchEvent(new Event('input')); p.value = {json.dumps(pw)}; p.dispatchEvent(new Event('input'));
-                    document.querySelector('form.login-card button[type=submit], form.login-card .btn').click() }})()""")
-                if expect_ok:
-                    await b.until(f"!!{APP}.user")
-                else:
-                    await b.until(f"!!{APP}.login.error")
-                    assert "falsch" in await b.js(f"{APP}.login.error")
-                    b.problems = [p for p in b.problems if "/api/auth/login" not in p]
-            for lang in ("de", "en"):
-                await b.js(f"i18n.set('{lang}')")
-                for page in PAGES:
-                    await b.js(f"location.hash = '#/{page}'")
-                    await b.until(f"{APP}.view === '{page}'")
-                    await asyncio.sleep(1.2)
-                    title = await b.js("(document.querySelector('main h1, main h2, .topbar h1, header h1') || {}).textContent || ''")
-                    if lang == "en":
-                        assert not any(w in title for w in ("Übersicht", "Dateien", "Benutzer", "Energie")), (page, title)
-                    r = await b.cmd("Page.captureScreenshot", format="png")
-                    (out / f"{lang}-{page}.png").write_bytes(base64.b64decode(r["data"]))
-            await b.js("i18n.set('en'); location.hash = '#/firewall'")
-            await b.until(f"{APP}.view === 'firewall' && document.querySelectorAll('.fw .row').length === 2")
-            await b.js("[...document.querySelectorAll('.fw .row-main')].find(x => x.textContent.includes('Jellyfin')).click()")
-            await b.until("document.querySelectorAll('.fw .item.open .fw-rule').length === 1")
-            texts = await b.js("[...document.querySelectorAll('.fw .fw-what')].map(x => x.textContent.trim())")
-            assert texts == ["Allow from 192.168.1.0/24", "Block all ports from 203.0.113.7"], texts
-            await b.js("document.querySelector('.fw .item.open .fw-seg button.on').click()")
-            assert await b.js(f"{APP}.fw.sel") == "8096"
-            (out / "fw-open.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
-            await b.js("document.querySelector('.fw .fw-addrule').click()")
-            await b.until(f"{APP}.dlg.kind === 'fwrule'")
-            assert await b.js(f"[{APP}.fw.form.port, {APP}.fw.form.proto]") == ["8096", "tcp"]
-            (out / "dlg-fwrule.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
-            await b.js(f"{APP}.dlg = {{ kind: null }}")
-            await shares_page(b, out)
-            await terminal_page(b)
-            await controls(b)
-            await b.js("i18n.set('de'); location.hash = '#/vms'")
-            await b.until(f"{APP}.view === 'vms' && ({APP}.vms?.length || {APP}.vms?.domains?.length || 0) >= 0")
-            await asyncio.sleep(1)
-            await b.js(f"{APP}.vmNewOpen()")
-            await asyncio.sleep(0.4)
-            await b.js(f"{APP}.f.name = 'test-vm'")
-            await b.js("[...document.querySelectorAll('.vmn-seg button')].find(x => x.textContent.trim() === 'Windows').click()")
-            await asyncio.sleep(0.3)
-            fw = await b.js(f"{APP}.f.firmware")
-            assert fw == "uefi-tpm", fw
-            (out / "dlg-vmnew.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
-            await b.js("[...document.querySelectorAll('.vmn-src button')][1].click()")
-            await b.until(f"{APP}.dlg.kind === 'vmfind' && ({APP}.vmFind.list || []).some(i => i.name === 'linux-test.iso')")
-            (out / "dlg-vmfind.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
-            await b.js("[...document.querySelectorAll('.vmf-item')].find(x => x.textContent.includes('linux-test.iso')).click()")
-            await b.until(f"{APP}.dlg.kind === 'vmnew' && ({APP}.f.iso || '').endsWith('/linux-test.iso')", timeout=15)
-            assert await b.js(f"{APP}.f.name") == "test-vm" and await b.js(f"{APP}.f.os") == "windows"
-            assert (ISO_DIR / "linux-test.iso").stat().st_size == 300_000 and not list(ISO_DIR.glob(".import-*"))
-            await b.js(f"{APP}.vmNewClose()")
-            await b.js(f"{APP}.vmOpen({{ name: 'web', state: 'running' }})")
-            await asyncio.sleep(1.2)
-            (out / "vm-details.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
-            await b.js(f"{APP}.popToggle('vm:db')")
-            await asyncio.sleep(0.3)
-            (out / "vm-menu.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
-            await b.js(f"{APP}.pop = null")
-            await b.js(f"{APP}.vmDlOpen && {APP}.vmDlOpen()")
-            await asyncio.sleep(0.3)
-            await b.js(f"{APP}.dlg = {{ kind: null }}")
-            await b.js(f"location.hash = '#/files/' + encodeURIComponent({json.dumps(str(STORAGE / 'e2e'))})")
-            await b.until(f"({APP}.fs.data?.entries || []).some(e => e.name === 'notiz.txt')")
-            menu = "(() => {{ const r = [...document.querySelectorAll('table.ft tbody tr')].find(x => x.textContent.includes('{}')); r.dispatchEvent(new MouseEvent('contextmenu', {{ bubbles: true, cancelable: true, clientX: 500, clientY: 300 }})) }})()"
-            item = "[...document.querySelectorAll('.pop.ctx button')].find(x => x.offsetParent && x.textContent.trim() === 'Datei teilen')"
-            await b.js(menu.format("notiz.txt"))
-            await b.until(f"!!{item}")
-            await asyncio.sleep(0.3)
-            (out / "ctx-file.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
-            await b.js(f"{item}.click()")
-            await b.until(f"{APP}.dlg.kind === 'link' && {APP}.f.path.endsWith('/notiz.txt')")
-            await asyncio.sleep(0.3)
-            await b.js(f"{APP}.dlg = {{ kind: null }}")
-            await b.js(f"location.hash = '#/files/' + encodeURIComponent({json.dumps(str(ADMIN_ONLY))})")
-            await b.until(f"({APP}.fs.data?.entries || []).some(e => e.name === 'private.txt') && document.querySelector('table.ft').textContent.includes('private.txt')")
-            await b.js(menu.format("private.txt"))
-            await b.until(f"!!{item}")
-            await b.js(f"{item}.click()")
-            await b.until(f"{APP}.dlg.kind === 'link' && {APP}.f.path.endsWith('/private.txt')")
-            await b.js(f"{APP}.saveLink()")
-            await b.until(f"!!{APP}.f.url")
-            await b.js(f"{APP}.dlg = {{ kind: null }}")
-            await b.js(f"{APP}.logout()")
-            await b.until(f"!{APP}.user")
-            await b.js("i18n.set('en')")
-            await asyncio.sleep(0.3)
-            label = await b.js("document.querySelector('label[for=u]').textContent")
-            assert label == "Username", label
-            await asyncio.sleep(0.5)
+            yield b
             pump.cancel()
-            return b.problems
     finally:
         proc.terminate()
         try:
@@ -600,6 +504,238 @@ async def scenario(base, out):
         except subprocess.TimeoutExpired:
             proc.kill()
         shutil.rmtree(prof, ignore_errors=True)
+
+
+async def scenario(base, out):
+    async with session(base) as b:
+        first = await b.js("[document.documentElement.lang, i18n.state.lang, document.querySelector('label[for=u]').textContent]")
+        assert first == ["en", "en", "Username"], first
+        await b.js("localStorage.setItem('lang','de'); i18n.set('de')")
+        for pw, expect_ok in (("falsch-falsch", False), (ADMIN_PW, True)):
+            await b.js(f"""(() => {{ const u = document.querySelector('#u'), p = document.querySelector('#p');
+                u.value = 'admin'; u.dispatchEvent(new Event('input')); p.value = {json.dumps(pw)}; p.dispatchEvent(new Event('input'));
+                document.querySelector('form.login-card button[type=submit], form.login-card .btn').click() }})()""")
+            if expect_ok:
+                await b.until(f"!!{APP}.user")
+            else:
+                await b.until(f"!!{APP}.login.error")
+                assert "falsch" in await b.js(f"{APP}.login.error")
+                b.problems = [p for p in b.problems if "/api/auth/login" not in p]
+        for lang in ("de", "en"):
+            await b.js(f"i18n.set('{lang}')")
+            for page in PAGES:
+                await b.js(f"location.hash = '#/{page}'")
+                await b.until(f"{APP}.view === '{page}'")
+                await asyncio.sleep(1.2)
+                title = await b.js("(document.querySelector('main h1, main h2, .topbar h1, header h1') || {}).textContent || ''")
+                if lang == "en":
+                    assert not any(w in title for w in ("Übersicht", "Dateien", "Benutzer", "Energie")), (page, title)
+                r = await b.cmd("Page.captureScreenshot", format="png")
+                (out / f"{lang}-{page}.png").write_bytes(base64.b64decode(r["data"]))
+        await b.js("i18n.set('en'); location.hash = '#/firewall'")
+        await b.until(f"{APP}.view === 'firewall' && document.querySelectorAll('.fw .row').length === 2")
+        await b.js("[...document.querySelectorAll('.fw .row-main')].find(x => x.textContent.includes('Jellyfin')).click()")
+        await b.until("document.querySelectorAll('.fw .item.open .fw-rule').length === 1")
+        texts = await b.js("[...document.querySelectorAll('.fw .fw-what')].map(x => x.textContent.trim())")
+        assert texts == ["Allow from 192.168.1.0/24", "Block all ports from 203.0.113.7"], texts
+        await b.js("document.querySelector('.fw .item.open .fw-seg button.on').click()")
+        assert await b.js(f"{APP}.fw.sel") == "8096"
+        (out / "fw-open.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
+        await b.js("document.querySelector('.fw .fw-addrule').click()")
+        await b.until(f"{APP}.dlg.kind === 'fwrule'")
+        assert await b.js(f"[{APP}.fw.form.port, {APP}.fw.form.proto]") == ["8096", "tcp"]
+        (out / "dlg-fwrule.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
+        await b.js(f"{APP}.dlg = {{ kind: null }}")
+        await shares_page(b, out)
+        await terminal_page(b)
+        await controls(b)
+        await b.js("i18n.set('de'); location.hash = '#/vms'")
+        await b.until(f"{APP}.view === 'vms' && ({APP}.vms?.length || {APP}.vms?.domains?.length || 0) >= 0")
+        await asyncio.sleep(1)
+        await b.js(f"{APP}.vmNewOpen()")
+        await asyncio.sleep(0.4)
+        await b.js(f"{APP}.f.name = 'test-vm'")
+        await b.js("[...document.querySelectorAll('.vmn-seg button')].find(x => x.textContent.trim() === 'Windows').click()")
+        await asyncio.sleep(0.3)
+        fw = await b.js(f"{APP}.f.firmware")
+        assert fw == "uefi-tpm", fw
+        (out / "dlg-vmnew.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
+        await b.js("[...document.querySelectorAll('.vmn-src button')][1].click()")
+        await b.until(f"{APP}.dlg.kind === 'vmfind' && ({APP}.vmFind.list || []).some(i => i.name === 'linux-test.iso')")
+        (out / "dlg-vmfind.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
+        await b.js("[...document.querySelectorAll('.vmf-item')].find(x => x.textContent.includes('linux-test.iso')).click()")
+        await b.until(f"{APP}.dlg.kind === 'vmnew' && ({APP}.f.iso || '').endsWith('/linux-test.iso')", timeout=15)
+        assert await b.js(f"{APP}.f.name") == "test-vm" and await b.js(f"{APP}.f.os") == "windows"
+        assert (ISO_DIR / "linux-test.iso").stat().st_size == 300_000 and not list(ISO_DIR.glob(".import-*"))
+        await b.js(f"{APP}.vmNewClose()")
+        await b.js(f"{APP}.vmOpen({{ name: 'web', state: 'running' }})")
+        await asyncio.sleep(1.2)
+        (out / "vm-details.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
+        await b.js(f"{APP}.popToggle('vm:db')")
+        await asyncio.sleep(0.3)
+        (out / "vm-menu.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
+        await b.js(f"{APP}.pop = null")
+        await b.js(f"{APP}.vmDlOpen && {APP}.vmDlOpen()")
+        await asyncio.sleep(0.3)
+        await b.js(f"{APP}.dlg = {{ kind: null }}")
+        await b.js(f"location.hash = '#/files/' + encodeURIComponent({json.dumps(str(STORAGE / 'e2e'))})")
+        await b.until(f"({APP}.fs.data?.entries || []).some(e => e.name === 'notiz.txt')")
+        menu = "(() => {{ const r = [...document.querySelectorAll('table.ft tbody tr')].find(x => x.textContent.includes('{}')); r.dispatchEvent(new MouseEvent('contextmenu', {{ bubbles: true, cancelable: true, clientX: 500, clientY: 300 }})) }})()"
+        item = "[...document.querySelectorAll('.pop.ctx button')].find(x => x.offsetParent && x.textContent.trim() === 'Datei teilen')"
+        await b.js(menu.format("notiz.txt"))
+        await b.until(f"!!{item}")
+        await asyncio.sleep(0.3)
+        (out / "ctx-file.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
+        await b.js(f"{item}.click()")
+        await b.until(f"{APP}.dlg.kind === 'link' && {APP}.f.path.endsWith('/notiz.txt')")
+        await asyncio.sleep(0.3)
+        await b.js(f"{APP}.dlg = {{ kind: null }}")
+        await b.js(f"location.hash = '#/files/' + encodeURIComponent({json.dumps(str(ADMIN_ONLY))})")
+        await b.until(f"({APP}.fs.data?.entries || []).some(e => e.name === 'private.txt') && document.querySelector('table.ft').textContent.includes('private.txt')")
+        await b.js(menu.format("private.txt"))
+        await b.until(f"!!{item}")
+        await b.js(f"{item}.click()")
+        await b.until(f"{APP}.dlg.kind === 'link' && {APP}.f.path.endsWith('/private.txt')")
+        await b.js(f"{APP}.saveLink()")
+        await b.until(f"!!{APP}.f.url")
+        await b.js(f"{APP}.dlg = {{ kind: null }}")
+        await b.js(f"{APP}.logout()")
+        await b.until(f"!{APP}.user")
+        await b.js("i18n.set('en')")
+        await asyncio.sleep(0.3)
+        label = await b.js("document.querySelector('label[for=u]').textContent")
+        assert label == "Username", label
+        await asyncio.sleep(0.5)
+        return b.problems
+
+
+async def sign_in(b):
+    await b.js("i18n.set('en')")
+    await b.js(f"""(() => {{ const u = document.querySelector('#u'), p = document.querySelector('#p');
+        u.value = 'admin'; u.dispatchEvent(new Event('input')); p.value = {json.dumps(ADMIN_PW)}; p.dispatchEvent(new Event('input'));
+        document.querySelector('form.login-card .btn').click() }})()""")
+    await b.until(f"!!{APP}.user && !!{APP}.s")
+
+
+def seen(sel):
+    return f"[...document.querySelectorAll({json.dumps(sel)})].filter(x => x.offsetParent)"
+
+
+async def overview_files_transfers(base):
+    async with session(base) as b:
+        await sign_in(b)
+        # Problems: one line each, nothing at all when the server is healthy
+        await b.until(f"{seen('.probs .entry b')}.some(x => x.textContent === 'broken has failed')")
+        await b.js(f"{APP}.disconnect()")  # no live data from here on
+        await b.js(f"(() => {{ const a = {APP}; clearInterval(a._poll); a.svcs = a.svcs.filter(x => x.state !== 'failed'); a.s = {{...a.s, disks: [{{mount: '/', total: 100, used: 40, percent: 40}}], power: {{scheduled: null, reboot_required: false}}}} }})()")
+        await b.until(f"{seen('.drive')}.length === 1 && !{seen('.probs')}.length")
+        await b.js(f"(() => {{ const a = {APP}; a.s = {{...a.s, disks: [{{mount: '/', total: 100, used: 95, percent: 95}}], power: {{scheduled: null, reboot_required: true}}}} }})()")
+        await b.until(f"{seen('.probs .entry b')}.map(x => x.textContent).join() === '/ is almost full,Restart required'")
+        assert await b.js(f"{seen('.probs a')}.map(x => x.getAttribute('href')).join()") == "#/power"
+        await b.js(f"{APP}.user = {{...{APP}.user, role: 'viewer'}}; 0")
+        await b.until(f"{seen('.probs .entry')}.length === 2 && !{seen('.probs a')}.length")
+        await b.js(f"{APP}.user = {{...{APP}.user, role: 'admin'}}; 0")
+        # Live graphs: CPU, memory and network, each drawn from the collected values
+        await b.js(f"{APP}.hist = {{ cpu: [10, 20, 30], ram: [40, 40, 41], rx: [1e6, 2e6, 1e6], tx: [1e5, 2e5, 1e5] }}; 0")
+        await b.until(f"{seen('.now-g')}.map(x => [...x.querySelectorAll('path')].filter(p => p.getAttribute('d')).length).join() === '1,1,2'")
+        # Drives: usable free space without the blocks reserved for root; /boot only once it fills up
+        await b.js(f"{APP}.s = {{ ...{APP}.s, disks: [{{ mount: '/', total: 100 * 2**30, used: 50 * 2**30, percent: 62.5 }}, {{ mount: '/boot', total: 2**30, used: 2**28, percent: 25 }}] }}; 0")
+        await b.until(f"{seen('.drive')}.map(x => x.querySelector('.drive-n b').textContent + ' ' + x.querySelector('.drive-f').textContent).join() === 'System 30.0 GB free'")
+        await b.js(f"{APP}.s = {{ ...{APP}.s, disks: [{{ mount: '/boot', total: 2**30, used: 0.8 * 2**30, percent: 80 }}] }}; 0")
+        await b.until(f"{seen('.drive .drive-f.warn')}.length === 1")
+        # Temperature: one reading per device with a readable name
+        await b.js(f"{APP}.s = {{ ...{APP}.s, temps: [{{ label: 'coretemp Package id 0', current: 44 }}, {{ label: 'coretemp Core 0', current: 41 }}, {{ label: 'nouveau', current: 47 }}] }}; 0")
+        await b.until(f"{seen('.v-i > span')}.map(x => x.textContent.replace(/[^0-9]/g, '')).join() === '44,47'")
+        # Favourites: above the graphs, and a stopped one starts from there
+        await b.js(f'''(() => {{ const a = {APP}, api = a.api; window.__post = '';
+            a.api = function (p, m, ...r) {{ if (m !== 'POST') return api.call(this, p, m, ...r); window.__post = p; a.api = api; return Promise.resolve({{ ok: true, data: {{ ok: true, state: 'active' }} }}) }};
+            a.svcs = a.svcs.map(x => ({{ ...x, fav: true, state: 'inactive', protected: false }})) }})()''')
+        await b.until(f"{seen('.fav button')}.length > 0 && document.querySelector('.favs').getBoundingClientRect().top < document.querySelector('.now').getBoundingClientRect().top")
+        name = await b.js(f"{seen('.fav b')}[0].textContent")
+        # States are words, never coloured dots
+        assert await b.js(f"document.querySelectorAll('.dot').length === 0 && {seen('.fav-n > span')}.every(x => x.textContent.trim())")
+        await b.js(f"{seen('.fav button')}[0].click()")
+        await b.until(f"window.__post === '/api/services/{name}.service/start'")
+        # Connection: silent while it works, visible when it is gone
+        assert not await b.js(f"{seen('.ph-t .b')}.length")
+        await b.js(f"{APP}.lost = true")
+        await b.until(f"{seen('.ph-t .b')}.map(x => x.textContent).join() === 'Disconnected'")
+        await b.js(f"{APP}.lost = false")
+        # Files: the row has one button, its menu has download and sharing
+        await b.js(f"location.hash = '#/files/' + encodeURIComponent({json.dumps(str(STORAGE / 'e2e'))})")
+        row = "[...document.querySelectorAll('table.ft tbody tr')].find(x => x.textContent.includes('notiz.txt'))"
+        await b.until(f"!!{row}")
+        assert await b.js(f"{row}.querySelectorAll('.cell-acts button').length") == 1
+        entry = "[...document.querySelectorAll('.pop.ctx button')].find(x => x.offsetParent && x.textContent.trim() === '{}')"
+        await b.js(f"{row}.querySelector('.cell-acts button').click()")
+        await b.until(f"!!{entry.format('Share file')} && !!document.activeElement.closest('.pop.ctx')")
+        assert await b.js("document.querySelectorAll('.pop.ctx button:not([role=menuitemcheckbox]) svg').length") == 0
+        await b.js(f"{entry.format('Share file')}.click()")
+        await b.until(f"{APP}.dlg.kind === 'link'")
+        await b.js(f"{APP}.dlg = {{ kind: null }}")
+        await b.js(f"window.got = null; {APP}.fDownload = e => {{ window.got = e.name }}; {row}.querySelector('.cell-acts button').click()")
+        await b.until(f"!!{entry.format('Download')}")
+        await b.js(f"{entry.format('Download')}.click()")
+        await b.until("window.got === 'notiz.txt'")
+        # Transfers: the bar opens the list
+        await b.js(f"{APP}.tx.items = [{{ id: 'x', type: 'up', name: 'film.mkv', state: 'run', size: 200, loaded: 84, count: 1, done: 0, skipped: 0, speed: 0, errors: [] }}]; 0")
+        await b.until(f"{seen('.tx-bar')}.length === 1 && document.querySelector('.tx-bar').textContent.includes('1 active · 42 %')")
+        await b.js("document.querySelector('.tx-bar').click()")
+        await b.until(f"{seen('.tx-panel .tx-name')}.map(x => x.textContent).join() === 'film.mkv'")
+        await b.js(f"{APP}.tx.items = []; 0")
+        return b.problems
+
+
+def test_overview_files_and_transfers(server):
+    script_helpers()
+    problems = asyncio.run(overview_files_transfers(server))
+    assert not problems, "Problems in the browser:\n" + "\n".join(dict.fromkeys(problems))
+
+
+DEMO = """(() => { const a = %s, GB = 1024 ** 3, t0 = Date.now() / 1000 - 86400, w = (k, n) => ((k * 7919) %% 97) / 97 * n;
+  a.disconnect(); clearInterval(a._poll); clearInterval(a._hpoll);
+  a.serverName = 'homeserver';
+  a.s = { ...a.s, hostname: 'homeserver', uptime: 1988000, load: [0.94, 0.81, 0.77], power: { scheduled: null, reboot_required: false },
+    cpu: { percent: 15, cores: 8, per_core: [18, 3, 14, 27, 9, 4, 21, 24], freq: 3400, model: 'Intel Core i5-10400' },
+    ram: { total: 32 * GB, used: 11.6 * GB, percent: 36, available: 20.4 * GB, cached: 9.1 * GB, swap_total: 4 * GB, swap_used: 0.08 * GB, swap_percent: 2 },
+    disks: [{ mount: '/', total: 234 * GB, used: 98 * GB, percent: 42 }, { mount: '/mnt/media', total: 3700 * GB, used: 2450 * GB, percent: 66 }],
+    net: { rx_bps: 1.6e6, tx_bps: 5.2e5 }, io: { read_bps: 2.1e6, write_bps: 4.4e5 }, temps: [{ label: 'coretemp Package id 0', current: 44 }, { label: 'coretemp Core 0', current: 41 }, { label: 'nouveau', current: 47 }, { label: 'nvme Composite', current: 38 }],
+    info: { os: 'Debian GNU/Linux 12 (bookworm)', kernel: '6.1.0-28-amd64', arch: 'x86_64', boot: Date.now() / 1000 - 1988000, ips: ['eno1: 192.168.1.10'], procs: 214, users: ['admin'] },
+    procs: [['jellyfin', 'jellyfin', 6.2, 4.1], ['postgres', 'postgres', 2.4, 2.2], ['smbd', 'root', 1.1, 0.4], ['nginx', 'www-data', 0.6, 0.2], ['sshd', 'root', 0.1, 0.1]].map((p, i) => ({ pid: 900 + i * 37, name: p[0], user: p[1], cpu: p[2], mem: p[3] })) };
+  a.hist = { cpu: [], ram: [], rx: [], tx: [] };
+  for (let k = 0; k < 60; k++) { a.hist.cpu.push(12 + w(k, 9) + (k > 22 && k < 31 ? 34 : 0)); a.hist.ram.push(35 + w(k, 2)); a.hist.rx.push(1.1e6 + w(k, 9e5)); a.hist.tx.push(3e5 + w(k + 4, 3e5)) }
+  a.svcs = a.svcs.filter(x => x.state !== 'failed').map(x => ({ ...x, fav: true }));
+  a.svcs.push(...[['jellyfin', 'Media server', 'active'], ['minecraft', 'Game server', 'inactive']].map(x => ({ ...a.svcs[0], name: x[0] + '.service', label: x[1], state: x[2], fav: true, protected: false, can_stop: true })));
+  a.hx.data = { points: Array.from({ length: 144 }, (_, k) => [t0 + k * 600, 13 + w(k, 7) + (k > 60 && k < 75 ? 38 : 0), 35 + w(k + 5, 4), 42 + w(k + 9, 5), k > 60 && k < 75 ? 9e6 : 8e4 + w(k, 4e4), 3e4 + w(k + 3, 3e4)]) };
+})()""" % APP
+
+
+async def gallery(base, out, theme):
+    """Every page, light and dark, desktop and phone. Only for looking at: SM_TEST_SHOTS=<folder> tests/run.sh -k screenshots"""
+    async def shot(name, w, h):
+        await b.cmd("Emulation.setDeviceMetricsOverride", width=w, height=h, deviceScaleFactor=1, mobile=w < 600)
+        await asyncio.sleep(0.25)
+        (out / f"{name}.png").write_bytes(base64.b64decode((await b.cmd("Page.captureScreenshot", format="png"))["data"]))
+
+    async with session(base) as b:
+        await sign_in(b)
+        for page in PAGES:
+            await b.js(f"location.hash = '#/{page}'")
+            await b.until(f"{APP}.view === '{page}'")
+            await asyncio.sleep(0.8)
+            await b.js(DEMO)
+            await b.js(f"document.documentElement.dataset.theme = '{theme}'")
+            await shot(f"{page}-{theme}", 1440, 1500 if page == "overview" else 900)
+            await shot(f"{page}-{theme}-phone", 390, 2200 if page == "overview" else 1000)
+
+
+@pytest.mark.skipif(not os.environ.get("SM_TEST_SHOTS"), reason="only with SM_TEST_SHOTS=<folder>")
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_screenshots(server, theme):
+    script_helpers()
+    out = Path(os.environ["SM_TEST_SHOTS"])
+    out.mkdir(parents=True, exist_ok=True)
+    asyncio.run(gallery(server, out, theme))
 
 
 def test_every_page_in_the_browser(server, tmp_path):
@@ -610,3 +746,99 @@ def test_every_page_in_the_browser(server, tmp_path):
     ignore = ("/ws/vm/", "WebSocket connection to")
     problems = [p for p in problems if not any(i in p for i in ignore)]
     assert not problems, "Problems in the browser:\n" + "\n".join(dict.fromkeys(problems))
+
+
+# Loading: what the pages show while answers are late, missing or wrong
+NET = r"""(() => { const f = window.fetch; window.__net = sessionStorage.net || ''; window.__posts = 0; window.__shift = [];
+  window.fetch = async (u, o) => { const p = String(u), me = p.includes('/auth/me');
+    if ((o || {}).method === 'POST') window.__posts++;
+    if (!p.startsWith('/api/')) return f(u, o);
+    if (window.__net === 'down') throw new TypeError('no connection');
+    if (window.__net === 'slow' && me) while (!window.__go) await new Promise(r => setTimeout(r, 20));   // the test decides when the sign-in is known
+    else if (window.__net === 'slow') await new Promise(r => setTimeout(r, 900 + p.split('?')[0].length * 13));
+    if (window.__net === 'fail' && !me) return new Response('{"detail":"broken"}', { status: 502, headers: { 'Content-Type': 'application/json' } });
+    return f(u, o) };
+  new PerformanceObserver(l => l.getEntries().forEach(e => window.__shift.push({ v: e.value, t: Math.round(e.startTime), n: e.sources.slice(0, 3).map(s => ((s.node || {}).className || (s.node || {}).tagName) + ' y' + Math.round(s.previousRect.y) + '>' + Math.round(s.currentRect.y)) }))).observe({ type: 'layout-shift', buffered: true });
+})()"""
+VISIBLE = "(s => [...document.querySelectorAll(s)].filter(e => e.checkVisibility()).length)"
+READY = f"typeof Alpine !== 'undefined' && !!{APP}.user && {VISIBLE}('.app .page-head h1') === 1"
+FRAME = "JSON.stringify(['.nav a', '.nav a.active', '.page-head h1', '.page-head ~ * .card, .page-head ~ .card'].map(s => { const e = [...document.querySelectorAll(s)].find(x => x.checkVisibility()); return e && Math.round(e.getBoundingClientRect().y) }))"
+
+
+@contextlib.asynccontextmanager
+async def prepared(base, w):
+    async with session(base) as b:
+        await sign_in(b)
+        await b.cmd("Emulation.setDeviceMetricsOverride", width=w, height=900, deviceScaleFactor=1, mobile=w < 600)
+        for page in PAGES:                     # first visit: remembers the sizes
+            await b.js(f"location.hash = '#/{page}'")
+            await asyncio.sleep(1.2)
+        await b.cmd("Page.addScriptToEvaluateOnNewDocument", source=NET)
+        yield b
+
+
+async def reopen(b, page, net):
+    await b.js(f"sessionStorage.net = {json.dumps(net)}; location.hash = '#/{page}'")
+    await b.cmd("Page.reload")
+    await b.until("typeof window.__net === 'string' && document.readyState === 'complete'")
+
+
+@pytest.mark.parametrize("w", [1440, 390])
+def test_slow_answers_do_not_move_the_page(server, w):
+    async def run():
+        async with prepared(server, w) as b:
+            for page in PAGES:
+                await reopen(b, page, "slow")
+                assert await b.js("!!document.querySelector('.boot .page-head')"), f"{page}: blank first paint"
+                boot = json.loads(await b.js(FRAME))
+                await b.js("window.__go = 1; 0")
+                await b.until(READY)
+                await asyncio.sleep(0.15)
+                assert json.loads(await b.js(FRAME))[:3] == boot[:3], f"{page}: first paint and page differ"
+                if page not in ("power", "terminal"):
+                    assert await b.js(f"{VISIBLE}('.skels') > 0"), f"{page}: no placeholder while loading"
+                assert await b.js(f"{VISIBLE}('.page .empty')") == 0, f"{page}: empty state while loading"
+                await asyncio.sleep(2)
+                assert await b.js(f"{VISIBLE}('.skels')") == 0, f"{page}: placeholder stays"
+                moved = json.loads(await b.js("JSON.stringify(window.__shift)"))
+                assert sum(m["v"] for m in moved) < 0.01, f"{page} at {w}px moved: {moved}"
+    script_helpers()
+    asyncio.run(run())
+
+
+def test_failed_requests_can_be_repeated(server):
+    async def run():
+        async with prepared(server, 1440) as b:
+            for page in [p for p in PAGES if p != "power"]:
+                await reopen(b, page, "fail")
+                await b.until(READY)
+                again = "[...document.querySelectorAll('.page button')].filter(e => e.checkVisibility() && e.textContent === 'Try again')"
+                await b.until(f"{again}.length > 0")
+                assert await b.js(f"{VISIBLE}('.skels')") == 0, f"{page}: placeholder next to the error"
+                await b.js(f"window.__net = ''; {again}.forEach(e => e.click()); 0")
+                await b.until(f"{again}.length === 0")
+    script_helpers()
+    asyncio.run(run())
+
+
+def test_unreachable_server_and_sign_out(server):
+    async def run():
+        async with prepared(server, 1440) as b:
+            await reopen(b, "users", "down")
+            await b.until("document.querySelector('.boot').innerText.includes('Server not reachable')")
+            assert await b.js(f"{VISIBLE}('.login')") == 0      # not signed out, just no answer
+            await b.js("window.__net = ''; 0")
+            await b.until(READY, 12)
+            await b.until(f"!!{APP}.users")
+            assert await b.js("!document.querySelector('.boot')")
+            # a second click while the first one is on its way sends nothing
+            await b.js(f"(() => {{ const a = {APP}; a.openUser(); a.f.username = 'twice'; a.f.password = 'long-enough-1'; a.f.password2 = 'long-enough-1'; window.__net = 'slow'; window.__posts = 0; a.saveUser(); a.saveUser(); }})()")
+            assert await b.js("window.__posts") == 1
+            assert await b.js(f"{APP}.saving")
+            # answers that arrive after signing out belong to nobody
+            await b.js(f"(() => {{ const a = {APP}; a.loadServices(); a.logout(); }})()")
+            await b.until(f"!{APP}.user")
+            await asyncio.sleep(1.6)
+            assert await b.js(f"!{APP}.svcs && !{APP}.users && !localStorage.shell")
+    script_helpers()
+    asyncio.run(run())

@@ -186,7 +186,9 @@ def test_vnc_relay(admin, fake, echo_server):
         assert ws.receive_bytes() == b"RFB 003.008\n"
         ws.send_bytes(b"hello")
         assert ws.receive_bytes() == b"HELLO"
-    time.sleep(0.2)
+    end = time.time() + 5  # the entry is written once the server has noticed the disconnect
+    while audit_rows("vm_console")[0]["result"] != "beendet" and time.time() < end:
+        time.sleep(0.05)
     assert [r["result"] for r in audit_rows("vm_console")[:2]] == ["beendet", "gestartet"]
 
 
