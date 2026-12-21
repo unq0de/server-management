@@ -9,14 +9,13 @@ window.transfersMixin = () => {
   let seq = 0, timer = null, poll = null, lastTick = 0, lastRefresh = 0, resumed = false;
 
   return {
-    tx: { open: false, tab: 'all', items: [] },
+    tx: { open: false, items: [] },
 
     txGrp(id) { return this.tx.items.find(x => x.id === id) },
     txActive(g) { return g.state === 'wait' || g.state === 'run' },
     txActiveCount() { return this.tx.items.filter(g => this.txActive(g)).length },
     txRunning() { let n = 0; for (const r of files.values()) n += r.running.size; return n },
     txHasActive() { return this.txActiveCount() > 0 },
-    txShown() { const t = this.tx.tab; return this.tx.items.filter(g => t === 'all' || (t === 'up' ? g.type === 'up' : t === 'down' ? g.type === 'down' : false)) },
     txPct(g) {
       if (g.state === 'done') return 100;
       if (g.size > 0) return Math.min(100, Math.round(g.loaded / g.size * 100));
@@ -29,7 +28,7 @@ window.transfersMixin = () => {
     },
     txSpeed() { return this.tx.items.reduce((n, g) => n + (this.txActive(g) ? g.speed || 0 : 0), 0) },
     txSummary() {
-      const n = this.txActiveCount(); if (!n) return T(this.tx.items.some(g => g.state === 'err' || g.state === 'attention') ? 'Fertig, einige brauchen Aufmerksamkeit' : 'Alle Übertragungen abgeschlossen');
+      const n = this.txActiveCount(); if (!n) return T(this.tx.items.some(g => g.state === 'err' || g.state === 'attention') ? 'Nicht alles wurde übertragen' : 'Alle Übertragungen abgeschlossen');
       const sp = this.txSpeed(); return `${T('{n} aktiv', { n })}${this.txOverall() ? ' · ' + this.txOverall() + ' %' : ''}${sp > 1024 ? ' · ' + this.rate(sp) : ''}`;
     },
     txIcon(g) { return g.type === 'down' ? 'download' : g.type === 'copy' ? (['zip', 'extract'].includes(g.op) ? 'package' : 'copy') : g.isDir ? 'folder' : 'upload' },
@@ -232,7 +231,7 @@ window.transfersMixin = () => {
     txReset() {
       for (const r of files.values()) { r.cancelled = true; r.q.length = 0; for (const j of [...r.running]) { try { j.xhr && j.xhr.abort() } catch { } } }
       for (const d of dls.values()) { try { d.ac.abort() } catch { } }
-      files.clear(); dls.clear(); this.tx = { open: false, tab: 'all', items: [] }; resumed = false;
+      files.clear(); dls.clear(); this.tx = { open: false, items: [] }; resumed = false;
       clearInterval(timer); timer = null; clearInterval(poll); poll = null; window.onbeforeunload = null;
     },
   };
